@@ -70,6 +70,44 @@ describe('graph build failure diagnostics', () => {
     wrapper.unmount()
   })
 
+  it('includes skipped batches on demand and can inspect history or undo a skip', async () => {
+    const skipped = { ...failure, disposition: 'skipped' as const, can_skip: false, can_undo: true }
+    vi.mocked(graphApi.failures).mockResolvedValueOnce({ items: [], total: 0, offset: 0, limit: 20 })
+      .mockResolvedValueOnce({ items: [skipped], total: 1, offset: 0, limit: 20 })
+      .mockResolvedValue({ items: [{ ...failure, can_skip: true }], total: 1, offset: 0, limit: 20 })
+    vi.mocked(graphApi.skipUnits).mockResolvedValue({ job, coverage: { source_complete: true, skipped_unit_count: 0, skipped_characters: 0 } })
+    const wrapper = mount(GraphBuildFailures, { props: { novelId: 'n', job, active: true } })
+    await flushPromises()
+    expect(wrapper.find('h3').text()).toContain('失败批次')
+    await wrapper.find('input[type="checkbox"]').setValue(true)
+    await flushPromises()
+    expect(graphApi.failures).toHaveBeenLastCalledWith('n', 'j1', 0, true)
+    expect(wrapper.find('h3').text()).toContain('失败与已跳过批次')
+    expect(wrapper.find('input[aria-label="选择 extract:261:0"]').exists()).toBe(false)
+    await wrapper.findAll('button').find(button => button.text() === '该批次历史请求')!.trigger('click')
+    expect(wrapper.emitted('history')).toEqual([['extract:261:0']])
+    await wrapper.findAll('button').find(button => button.text() === '撤销跳过')!.trigger('click')
+    await flushPromises()
+    expect(graphApi.skipUnits).toHaveBeenCalledExactlyOnceWith('n', 'j1', { graph_version: 'v1', unit_ids: ['extract:261:0'], reason: '' }, true)
+    expect(wrapper.text()).toContain('已撤销跳过，批次恢复为待处理。')
+    expect(wrapper.find('input[aria-label="选择 extract:261:0"]').exists()).toBe(true)
+    expect(wrapper.emitted('changed')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('offers a retry after failure loading fails', async () => {
+    vi.mocked(graphApi.failures).mockRejectedValueOnce(new Error('诊断服务暂时不可用'))
+      .mockResolvedValue({ items: [failure], total: 1, offset: 0, limit: 20 })
+    const wrapper = mount(GraphBuildFailures, { props: { novelId: 'n', job, active: true } })
+    await flushPromises()
+    expect(wrapper.find('[role="alert"]').text()).toContain('诊断服务暂时不可用')
+    await wrapper.find('[role="alert"] button').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain(failure.unit_id)
+    wrapper.unmount()
+  })
+
   it('paginates and resets the page when switching jobs', async () => {
     vi.mocked(graphApi.failures).mockImplementation(async (_novel, _job, offset = 0) =>
       ({ items: [{ ...failure, unit_id: `unit-${offset}` }], total: 21, offset, limit: 20 }))

@@ -123,8 +123,22 @@ const stageOrder = ['extracting', 'cataloging', 'linking', 'auditing', 'resolvin
         <p>拒绝身份线索 {{ quality.identity_rejected_count }} 条 · 身份不确定 {{ quality.ambiguous_count }} 次 · 批量消歧请求 {{ quality.batch_request_count }} 次</p>
         <p v-if="quality.mention_count !== undefined">本次构建：已绑定 {{ quality.resolved_mentions }}/{{ quality.mention_count }} 处提及 · 待确认 {{ quality.pending_mentions }} 处 · 待确认事实 {{ quality.pending_facts }} 条。待确认记录不单独生成图节点。</p>
       </section>
-<p v-if="!quality" class="compact-empty">完成抽取后，这里会显示实体筛选和身份校验结果。</p></div><div v-show="tab === 'diagnostics'"><GraphBuildFailures :novel-id="novelId || status.job?.novel_id || ''" :job="status.job" :active="active && tab === 'diagnostics'" @changed="emit('refresh')" @history="showHistory" />      <section v-if="status.job?.events.length" class="build-diagnostics"><h3>构建诊断（最近 {{ status.job.events.length }} 条）</h3><small>过滤项是校验后未采纳的候选；本次停止原因见上方提示。</small><ul><li v-for="(event, i) in status.job.events" :key="i">{{ eventLabel(event.code) }}</li></ul></section>
-<p v-if="!status.job?.events.length" class="compact-empty">暂无构建诊断记录。</p></div><div v-show="tab === 'requests'"><GraphRequestLogs :novel-id="novelId || status.job?.novel_id || ''" :active="active && tab === 'requests'" :unit-id="historyUnit" :history-key="historyKey" :request-count="status.job?.usage.request_count" /></div></div>
+<p v-if="!quality" class="compact-empty">完成抽取后，这里会显示实体筛选和身份校验结果。</p></div>
+      <div v-show="tab === 'diagnostics'" class="build-diagnostics-page">
+        <GraphBuildFailures :novel-id="novelId || status.job?.novel_id || ''" :job="status.job" :active="active && tab === 'diagnostics'" @changed="emit('refresh')" @history="showHistory" />
+        <details v-if="status.job?.events.length" :key="`${novelId}/${status.job.job_id}`" class="build-event-details">
+          <summary>
+            <span class="build-event-title">构建诊断<span>最近 {{ status.job.events.length }} 条</span></span>
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m6 8 4 4 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </summary>
+          <div class="build-event-content">
+            <p>过滤项是校验后未采纳的候选；本次停止原因见上方提示。</p>
+            <ul><li v-for="(event, i) in status.job.events" :key="i">{{ eventLabel(event.code) }}</li></ul>
+          </div>
+        </details>
+        <p v-else class="build-events-empty">暂无构建诊断记录。</p>
+      </div>
+      <div v-show="tab === 'requests'"><GraphRequestLogs :novel-id="novelId || status.job?.novel_id || ''" :active="active && tab === 'requests'" :unit-id="historyUnit" :history-key="historyKey" :request-count="status.job?.usage.request_count" /></div></div>
     <PanelDrawer :open="active && optionsOpen" title="构建说明与参数" @close="optionsOpen = false">      <p>{{ status.model_name || '聊天模型未配置' }} · {{ status.source_characters.toLocaleString() }} 字 · 预计 {{ status.estimated_extraction_units }} 个抽取批次</p>
       <div class="graph-build-options"><p class="graph-notice">连接失败或服务端错误最多额外重试 2 次；每个叶子批次每轮最多 8 次请求。当前阶段结束后，可重试的失败批次最多自动补跑 1 轮；未补齐且未经人工跳过的批次会阻止发布。</p>
       <p v-if="status.max_output_tokens" class="graph-notice">单次输出最多 {{ status.max_output_tokens }} token · 请求超时上限 {{ status.request_timeout_seconds }} 秒。较大片段超时或输出达到上限时自动拆分；其他超时最多额外重试 {{ status.timeout_retries }} 次。</p>
@@ -134,3 +148,21 @@ const stageOrder = ['extracting', 'cataloging', 'linking', 'auditing', 'resolvin
 </PanelDrawer>
   </section>
 </template>
+
+<style scoped>
+.build-diagnostics-page { width: 100%; max-width: 1280px; min-width: 0; margin-inline: auto; }
+.build-event-details { margin-top: 24px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); overflow-wrap: anywhere; }
+.build-event-details summary { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 56px; padding: 14px 20px; border-radius: 10px; list-style: none; cursor: pointer; }
+.build-event-details summary::-webkit-details-marker { display: none; }
+.build-event-details summary:hover { background: var(--paper); }
+.build-event-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; font-size: 13px; font-weight: 600; }
+.build-event-title > span { color: var(--muted); font-size: 12px; font-weight: 400; }
+.build-event-details summary > svg { width: 18px; height: 18px; color: var(--muted); }
+.build-event-details[open] summary > svg { transform: rotate(180deg); }
+.build-event-content { padding: 0 20px 16px; border-top: 1px solid var(--line); }
+.build-event-content p { margin: 14px 0 8px; color: var(--muted); font-size: 12px; line-height: 1.8; }
+.build-event-content ul { margin: 0; padding-left: 18px; }
+.build-event-content li { padding: 8px 0; color: var(--muted); font-size: 13px; line-height: 1.8; }
+.build-event-content li + li { border-top: 1px solid var(--line); }
+.build-events-empty { margin: 24px 0 0; color: var(--muted); font-size: 12px; text-align: center; }
+</style>
