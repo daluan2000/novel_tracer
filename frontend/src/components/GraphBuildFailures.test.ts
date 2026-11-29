@@ -4,7 +4,7 @@ import { graphApi } from '../api'
 import type { GraphBuildFailure, GraphJob } from '../graphTypes'
 import GraphBuildFailures from './GraphBuildFailures.vue'
 
-vi.mock('../api', () => ({ graphApi: { failures: vi.fn() } }))
+vi.mock('../api', () => ({ graphApi: { failures: vi.fn(), skipPreview: vi.fn(), skipUnits: vi.fn(), requestDetail: vi.fn() } }))
 const job: GraphJob = {
   job_id: 'j1', graph_version: 'v1', status: 'failed', phase: 'extracting', stop_requested: false,
   can_resume: true, error_code: 'graph_units_pending', extraction: { completed: 4, total: 5 },
@@ -21,6 +21,41 @@ const failure: GraphBuildFailure = {
 
 describe('graph build failure diagnostics', () => {
   beforeEach(() => vi.resetAllMocks())
+  it('previews an explicit multi-unit selection and saves once without starting a build', async () => {
+    const second = { ...failure, unit_id: 'extract:262:0', can_skip: true }
+    vi.mocked(graphApi.failures).mockResolvedValueOnce({ items: [{ ...failure, can_skip: true }, second], total: 2, offset: 0, limit: 20 })
+      .mockResolvedValue({ items: [], total: 0, offset: 0, limit: 20 })
+    vi.mocked(graphApi.skipPreview).mockResolvedValue({ graph_version: 'v1', unit_count: 2, message: '允许发布有缺失范围的图谱', items: [] })
+    vi.mocked(graphApi.skipUnits).mockResolvedValue({ job, coverage: { source_complete: false, skipped_unit_count: 2, skipped_characters: 100 } })
+    const wrapper = mount(GraphBuildFailures, { props: { novelId: 'n', job, active: true } })
+    await flushPromises()
+    await wrapper.find('input[aria-label="选择 extract:261:0"]').setValue(true)
+    await wrapper.find('input[aria-label="选择 extract:262:0"]').setValue(true)
+    await wrapper.findAll('button').find(b => b.text() === '预览跳过所选 2 批')!.trigger('click')
+    await flushPromises()
+    expect(graphApi.skipUnits).not.toHaveBeenCalled()
+    await wrapper.find('textarea').setValue('已查看原文')
+    await wrapper.findAll('button').find(b => b.text() === '确认跳过 2 个批次')!.trigger('click')
+    await flushPromises()
+    expect(graphApi.skipUnits).toHaveBeenCalledExactlyOnceWith('n', 'j1', { graph_version: 'v1', unit_ids: ['extract:261:0', 'extract:262:0'], reason: '已查看原文' }, false)
+    expect(wrapper.text()).toContain('点击“继续构建”处理剩余内容')
+    expect(wrapper.emitted('changed')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('discards a late skip preview after switching novels', async () => {
+    let resolve!: (value: { graph_version: string; unit_count: number; message: string; items: [] }) => void
+    vi.mocked(graphApi.failures).mockResolvedValue({ items: [{ ...failure, can_skip: true }], total: 1, offset: 0, limit: 20 })
+    vi.mocked(graphApi.skipPreview).mockReturnValue(new Promise(done => { resolve = done }))
+    const wrapper = mount(GraphBuildFailures, { props: { novelId: 'n', job, active: true } })
+    await flushPromises()
+    await wrapper.findAll('button').find(b => b.text() === '预览跳过此批次')!.trigger('click')
+    await wrapper.setProps({ novelId: 'other', job: { ...job, job_id: 'other' } })
+    resolve({ graph_version: 'v1', unit_count: 1, message: 'OLD-NOVEL-PREVIEW', items: [] })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('OLD-NOVEL-PREVIEW')
+    wrapper.unmount()
+  })
   it('loads only when visible and displays safe actionable diagnostics', async () => {
     vi.mocked(graphApi.failures).mockResolvedValue({ items: [failure], total: 1, offset: 0, limit: 20 })
     const wrapper = mount(GraphBuildFailures, { props: { novelId: 'n', job, active: false } })

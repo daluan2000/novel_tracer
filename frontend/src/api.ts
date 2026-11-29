@@ -10,7 +10,8 @@ import type {
   SectionPage,
 } from './types'
 import type { GraphFilters, GraphGroup, GraphNode, GraphPage, GraphResult, GraphStatus, GraphJob, GraphUnresolved, GraphHistory,
-  GraphMergeRequest, GraphMergePreview, GraphCorrection, GraphMutation, GraphFailurePage } from './graphTypes'
+  GraphMergeRequest, GraphMergePreview, GraphCorrection, GraphMutation, GraphFailurePage, GraphRequestPage, GraphRequestFilters,
+  GraphRequestDetail, GraphBuildLogPage, GraphSkipRequest, GraphSkipPreview, GraphCoverage, GraphCoveragePage } from './graphTypes'
 
 export class ApiError extends Error {
   constructor(
@@ -49,8 +50,23 @@ function graphParams(version: string, filters: GraphFilters = {}, extra: Record<
 }
 const graphBase = (id: string) => `/api/novels/${encodeURIComponent(id)}/graph`
 export const graphApi = {
-  failures: (id: string, jobId: string, offset = 0) => request<GraphFailurePage>(
-    `${graphBase(id)}/builds/${encodeURIComponent(jobId)}/failures?offset=${offset}&limit=20`),
+  requestBuilds: (id: string, offset = 0) => request<GraphBuildLogPage>(`${graphBase(id)}/builds?offset=${offset}&limit=20`),
+  requests: (id: string, filters: GraphRequestFilters = {}, offset = 0) => {
+    const params = new URLSearchParams({ offset: String(offset), limit: '20' })
+    Object.entries(filters).forEach(([key, value]) => { if (value) params.set(key, value) })
+    return request<GraphRequestPage>(`${graphBase(id)}/requests?${params}`)
+  },
+  requestDetail: (id: string, attemptId: string) => request<GraphRequestDetail>(`${graphBase(id)}/requests/${encodeURIComponent(attemptId)}`),
+  skipPreview: (id: string, jobId: string, body: GraphSkipRequest) => request<GraphSkipPreview>(`${graphBase(id)}/builds/${encodeURIComponent(jobId)}/skips/preview`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  }),
+  skipUnits: (id: string, jobId: string, body: GraphSkipRequest, undo = false) => request<{ job: GraphJob; coverage: GraphCoverage }>(
+    `${graphBase(id)}/builds/${encodeURIComponent(jobId)}/skips${undo ? '/undo' : ''}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    }),
+  coverage: (id: string, version: string, offset = 0) => request<GraphCoveragePage>(`${graphBase(id)}/coverage?${new URLSearchParams({ version, offset: String(offset), limit: '20' })}`),
+  failures: (id: string, jobId: string, offset = 0, includeSkipped = false) => request<GraphFailurePage>(
+    `${graphBase(id)}/builds/${encodeURIComponent(jobId)}/failures?offset=${offset}&limit=20${includeSkipped ? '&include_skipped=true' : ''}`),
   history: (id: string, offset = 0) => request<GraphHistory>(`${graphBase(id)}/history?offset=${offset}&limit=20`),
   previewMerge: (id: string, body: GraphMergeRequest) => request<GraphMergePreview>(`${graphBase(id)}/merges/preview`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),

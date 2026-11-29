@@ -38,6 +38,17 @@ def safe_identifier(value):
     return value
 
 
+def safe_message(value):
+    if not isinstance(value, str):
+        return None
+    for key, secret in os.environ.items():
+        if len(secret) >= 4 and any(word in key.upper() for word in ("KEY", "TOKEN", "SECRET", "PASSWORD")):
+            value = value.replace(secret, "[已隐藏]")
+    value = re.sub(r"(?i)bearer\s+\S+|\S*(?:sk-|secret|password)\S*", "[已隐藏]", value)
+    value = re.sub(r"(?i)(api[_-]?key|authorization)\s*[:=]\s*[^\s,;]+", r"\1=[已隐藏]", value)
+    return value[:2000]
+
+
 def classify(error):
     seen, chain = set(), []
     while error is not None and id(error) not in seen:
@@ -86,6 +97,8 @@ def classify(error):
         return {"code": code, "summary": SUMMARIES[code], "fatal": fatal, "retryable": retryable,
                 "exception_type": safe_identifier(type(error).__name__), "http_status": status,
                 "provider_code": provider,
+                "provider_message": safe_message(body.get("message")),
+                "provider_type": safe_identifier(body.get("type")), "parameter": safe_identifier(body.get("param")),
                 "request_id": safe_identifier(getattr(error, "request_id", None) or headers.get("x-request-id"))}
 
 

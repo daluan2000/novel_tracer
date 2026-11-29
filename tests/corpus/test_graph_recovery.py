@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from novel_agent.corpus.knowledge_graph.recovery import PhaseRecovery, RequestFailure, PendingUnits, classify
 from novel_agent.corpus.knowledge_graph.catalog import build_catalog
 from novel_agent.corpus.knowledge_graph.models import GraphError
-from novel_agent.corpus.knowledge_graph.storage import GraphStorage, RECOVERY_SCHEMA, SCHEMA
+from novel_agent.corpus.knowledge_graph.storage import GraphStorage, JOURNAL_SCHEMA, RECOVERY_SCHEMA, SCHEMA
 from novel_agent.web.app import create_app
 from test_graph_concurrency import FunctionModel
 from test_knowledge_graph import upload, wait_job
@@ -158,7 +158,7 @@ def test_v4_migration_preserves_units_and_unknown_legacy_errors(tmp_path):
     storage = GraphStorage(tmp_path)
     storage.root.mkdir()
     with sqlite3.connect(storage.path) as db:
-        db.executescript(SCHEMA.replace(RECOVERY_SCHEMA, '').replace('user_version=5', 'user_version=4'))
+        db.executescript(SCHEMA.replace(JOURNAL_SCHEMA, "").replace(RECOVERY_SCHEMA, '').replace('user_version=6', 'user_version=4'))
         db.execute("INSERT INTO graph_versions(version,novel_id,state,fingerprint,source_identity,model_identity,created_at) VALUES('v','n','published','f','{}','{}','2026-11-29')")
         db.execute("INSERT INTO graph_novels VALUES('n','v')")
         db.execute("INSERT INTO graph_jobs(job_id,novel_id,version,status,created_at,updated_at) VALUES('j','n','v','failed','2026-11-29','2026-11-29')")
@@ -168,7 +168,7 @@ def test_v4_migration_preserves_units_and_unknown_legacy_errors(tmp_path):
     storage.open()
     try:
         with storage.connect() as db:
-            assert db.execute('PRAGMA user_version').fetchone()[0] == 5
+            assert db.execute('PRAGMA user_version').fetchone()[0] == 6
             assert db.execute('SELECT COUNT(*) FROM graph_unit_recovery').fetchone()[0] == 1
         assert storage.unit('v', 'extract:0:0')['result'] == {'saved': True}
         assert storage.failures('v')['items'][0]['error']['summary'] == '模型请求失败，具体原因未知。'

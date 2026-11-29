@@ -20,6 +20,12 @@ class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class SkipUnitsRequest(StrictModel):
+    graph_version: str = Field(min_length=1, max_length=100)
+    unit_ids: list[Annotated[str, Field(min_length=1, max_length=150)]] = Field(min_length=1, max_length=100)
+    reason: str = Field(default="", max_length=1000)
+
+
 class Anchor(StrictModel):
     span_id: str
     quote: str = Field(min_length=1, max_length=600)

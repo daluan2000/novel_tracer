@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from novel_agent.corpus.knowledge_graph.storage import RECOVERY_SCHEMA
+from novel_agent.corpus.knowledge_graph.storage import JOURNAL_SCHEMA, RECOVERY_SCHEMA
 from fastapi.testclient import TestClient
 
 from novel_agent.corpus.knowledge_graph.concurrency import BuildStopped, parallel_map
@@ -413,7 +413,7 @@ def test_schema_one_migrates_preserving_published_version_and_missing_times(tmp_
     folder = tmp_path / "knowledge_graph"
     folder.mkdir()
     with sqlite3.connect(folder / "graph.sqlite3") as db:
-        db.executescript(SCHEMA.replace(RECOVERY_SCHEMA, "").replace(PHASE_SCHEMA + ";\n", "").replace(REVISION_SCHEMA, "").replace("user_version=5", "user_version=1"))
+        db.executescript(SCHEMA.replace(JOURNAL_SCHEMA, "").replace(RECOVERY_SCHEMA, "").replace(PHASE_SCHEMA + ";\n", "").replace(REVISION_SCHEMA, "").replace("user_version=6", "user_version=1"))
         db.execute("INSERT INTO graph_versions(version,novel_id,state,fingerprint,source_identity,model_identity,created_at) VALUES('v','n','published','f','{}','{}',?)", (now(),))
         db.execute("INSERT INTO graph_novels VALUES('n','v')")
         db.execute("INSERT INTO graph_jobs(job_id,novel_id,version,status,created_at,updated_at) VALUES('j','n','v','completed',?,?)", (now(), now()))
@@ -426,6 +426,6 @@ def test_schema_one_migrates_preserving_published_version_and_missing_times(tmp_
         storage.add_phase_time("j", "extracting", 3)
         assert storage.phase_times("j") == {"extracting": 5}
         with storage.connect() as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 5
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 6
     finally:
         storage.close()

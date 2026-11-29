@@ -32,8 +32,10 @@ class GraphReadSession:
         return start, end
 
     def meta(self, reason=None):
+        coverage = self.storage.coverage(self.graph_version)
         return {"graph_version": self.graph_version, "truncated": bool(reason),
-                "truncation_reason": reason, "search_complete": reason is None}
+                "truncation_reason": reason, "search_complete": reason is None,
+                **{key: coverage[key] for key in ("source_complete", "skipped_unit_count", "skipped_characters")}}
 
     def _check(self, db):
         row = db.execute("SELECT state FROM graph_versions WHERE novel_id=? AND version=?", (self.novel_id, self.graph_version)).fetchone()

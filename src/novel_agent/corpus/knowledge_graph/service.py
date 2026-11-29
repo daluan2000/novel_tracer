@@ -16,7 +16,8 @@ from pathlib import Path
 from typing import Callable
 from urllib.parse import urlsplit, urlunsplit
 
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import HumanMessage, SystemMessage, convert_to_openai_messages
+from langchain_core.utils.function_calling import convert_to_openai_tool
 
 from novel_agent.runtime.config import (ModelConfig, structured_output_retries, graph_request_timeout_seconds,
     graph_request_retries, graph_max_output_tokens, graph_extraction_concurrency,
@@ -34,6 +35,7 @@ from .revisions import GraphRevisions
 from .catalog import BINDING_PROMPT, CATALOG_PROMPT, build_catalog
 from .storage import GraphStorage, encode, now
 from .recovery import PhaseRecovery, RequestFailure, PendingUnits, SUMMARIES, classify
+from .journal import RequestJournal, coverage_summary
 
 LOGGER = logging.getLogger(__name__)
 ACTIVE = {"queued", "building", "stopping"}
@@ -110,6 +112,7 @@ def model_identity(config):
 class KnowledgeGraphService:
     def __init__(self, root: Path, novels, model_factory: Callable | None = None):
         self.storage = GraphStorage(root)
+        self.journal = RequestJournal(self.storage)
         self.revisions = GraphRevisions(self.storage)
         self.novels, self.model_factory = novels, model_factory
         self.error_code = None
@@ -207,6 +210,7 @@ class KnowledgeGraphService:
                         result["revision"] = self.revisions.metadata(db, version)
                         counts = json.loads(row[0])
                         result["counts"] = {key: counts[key] for key in ("entity_count", "relation_count")}
+                        result["coverage"] = coverage_summary(counts)
         except sqlite3.Error:
             self.error_code = "graph_storage_unavailable"
             result.update(available=False, error_code=self.error_code)
@@ -250,7 +254,9 @@ class KnowledgeGraphService:
                 result["cached"] = counts[(kind, "extracted")]
             kinds = {"extract": "extracting", "cataloging": "cataloging", "linking": "linking", "auditing": "auditing"}
             result["failed"] = failed_by_phase.get(kinds.get(kind, kind), 0)
-            result["pending"] = max(0, result["total"] - result["completed"] - result["failed"])
+            if counts.get((kind, "skipped"), 0):
+                result["skipped"] = counts[(kind, "skipped")]
+            result["pending"] = max(0, result["total"] - result["completed"] - result["failed"] - result.get("skipped", 0))
             return result
         elapsed = job["elapsed_seconds"]
         clock = self.running_since
@@ -269,6 +275,7 @@ class KnowledgeGraphService:
                 "elapsed_seconds": elapsed, "error_code": job["error_code"], "events": events,
                 "phase_elapsed_seconds": phase_seconds, "phase_model_seconds": model_seconds,
                 "quality_stats": quality,
+                "coverage": coverage_summary(totals),
                 "novel_id": job["novel_id"], "failed_unit_count": failed_units,
                 "recovery_state": job.get("recovery_state", "processing"),
                 "latest_error": json.loads(latest_failure[0]) if latest_failure else None,
@@ -308,9 +315,9 @@ class KnowledgeGraphService:
                 else:
                     active = self.storage.active(novel_id)
                     if mode == "start" and active:
-                        row = db.execute("SELECT fingerprint FROM graph_versions WHERE version=?", (active,)).fetchone()
+                        row = db.execute("SELECT fingerprint,counts_json FROM graph_versions WHERE version=?", (active,)).fetchone()
                         if row[0] == fingerprint:
-                            return {"cache_hit": True, "graph_version": active, "status": "completed"}, 200
+                            return {"cache_hit": True, "graph_version": active, "status": "completed", "coverage": coverage_summary(json.loads(row[1]))}, 200
                     if mode == "start" and current and current["status"] in {"failed", "stopped"}:
                         raise GraphError("graph_resume_required", "存在未完成任务，请选择继续或重建。")
                     version, job_id = uuid.uuid4().hex, uuid.uuid4().hex
@@ -372,16 +379,20 @@ class KnowledgeGraphService:
             self.reader(novel_id, version)
             return self.revisions.corrections(novel_id, version)
 
-    def failures(self, novel_id, job_id, offset=0, limit=20):
+    def failures(self, novel_id, job_id, offset=0, limit=20, include_skipped=False):
         self._available()
         self.novels.get(novel_id)
         job = self.storage.job(novel_id, job_id)
         if job is None:
             raise GraphError("graph_object_not_found", "构建任务不存在。", 404)
-        result = self.storage.failures(job["version"], offset, limit)
+        result = self.storage.failures(job["version"], offset, limit, include_skipped)
         corpus = self.novels.get(novel_id).corpus
         sections = {section.section_id: section.title for section in corpus.document.sections}
+        latest_job = self.storage.job(novel_id)
         for item in result["items"]:
+            editable = bool(latest_job and latest_job["job_id"] == job_id and job["status"] in {"failed", "stopped"} and job["phase"] == "extracting")
+            item["can_skip"] = item["disposition"] == "pending" and item["unit_id"].startswith("extract:") and editable
+            item["can_undo"] = item["disposition"] == "skipped" and editable
             if item["location"] is None and item["unit_id"].startswith("extract:"):
                 root_id = ":".join(item["unit_id"].split(":")[:3])
                 root = next((w for w in windows(corpus) if w.unit_id == root_id), None)
@@ -391,6 +402,99 @@ class KnowledgeGraphService:
             if item["location"]:
                 item["location"]["section_title"] = sections.get(item["location"].get("section_id"))
         return result
+
+    def request_builds(self, novel_id, offset=0, limit=20):
+        self._available()
+        self.novels.get(novel_id)
+        return self.journal.builds(novel_id, offset, limit)
+
+    def requests(self, novel_id, **filters):
+        self._available()
+        self.novels.get(novel_id)
+        return self.journal.requests(novel_id, **filters)
+
+    def _request_window(self, novel_id, version, unit_id):
+        item = self.novels.get(novel_id)
+        with self.storage.connect() as db:
+            row = db.execute("SELECT source_identity FROM graph_versions WHERE novel_id=? AND version=?", (novel_id, version)).fetchone()
+        if not row or json.loads(row[0]) != source_identity(item):
+            raise GraphError("graph_request_content_unavailable", "原文或位置映射已变化，无法还原此请求。")
+        parts = unit_id.split(":")
+        root_id = ":".join(parts[:3])
+        window = next((w for w in windows(item.corpus) if w.unit_id == root_id), None)
+        if window is None:
+            raise GraphError("graph_request_content_unavailable", "无法定位此抽取批次。")
+        for suffix in parts[3:]:
+            parent = self.storage.unit(version, window.unit_id)
+            if suffix not in {"a", "b"} or not parent or parent["status"] != "split":
+                raise GraphError("graph_request_content_unavailable", "拆分检查点不可用，无法还原此请求。")
+            window = split_window(item.corpus, window, min_chars=parent["result"].get("split_min_chars", 500))[0 if suffix == "a" else 1]
+        unit = self.storage.unit(version, unit_id)
+        if unit is None or digest(window.payload(item.corpus)) != unit["input_hash"]:
+            raise GraphError("graph_request_content_unavailable", "原文与检查点哈希不匹配。")
+        chunk = item.corpus.get_chunk(window.chunk_id)
+        section = next(s for s in item.corpus.document.sections if s.section_id == chunk.section_id)
+        location = {"unit_id": unit_id, "input_hash": unit["input_hash"], "chunk_id": window.chunk_id,
+                    "section_id": chunk.section_id, "section_title": section.title, "start_char": window.start, "end_char": window.end}
+        return window, location
+
+    def request_detail(self, novel_id, attempt_id):
+        self._available()
+        self.novels.get(novel_id)
+        detail = self.journal.detail(novel_id, attempt_id)
+        attempt = detail["attempt"]
+        job = self.storage.job(novel_id, attempt["job_id"])
+        latest = self.storage.job(novel_id)
+        unit = self.storage.unit(attempt["graph_version"], attempt["unit_id"])
+        editable = bool(latest and latest["job_id"] == job["job_id"] and job["status"] in {"failed", "stopped"} and job["phase"] == "extracting" and unit and unit["kind"] == "extract")
+        with self.storage.connect() as db:
+            failure = db.execute("SELECT 1 FROM graph_unit_recovery WHERE version=? AND unit_id=? AND failed=1", (attempt["graph_version"], attempt["unit_id"])).fetchone()
+        detail.update(can_skip=bool(editable and unit["status"] == "pending" and failure),
+                      can_undo=bool(editable and unit["status"] == "skipped"), location=None)
+        if attempt["unit_id"].startswith("extract:"):
+            try:
+                window, location = self._request_window(novel_id, attempt["graph_version"], attempt["unit_id"])
+                detail["location"] = location
+                detail["core_text"] = self.novels.get(novel_id).corpus.document.source.text[window.start:window.end]
+                if detail["request"] is None:
+                    with self.storage.connect() as db:
+                        model = json.loads(db.execute("SELECT model_identity FROM graph_versions WHERE version=?", (attempt["graph_version"],)).fetchone()[0])
+                    detail["request"] = {"model": model["model_name"], "messages": [
+                        {"role": "system", "content": EXTRACTION_PROMPT + "\n\n" + output_contract(ExtractionBatch)},
+                        {"role": "user", "content": encode(window.payload(self.novels.get(novel_id).corpus))}],
+                        "tools": [convert_to_openai_tool(ExtractionBatch)]}
+                    detail["content_origin"] = "reconstructed"
+                    detail["reconstruction_limits"] = ["原文及位置已通过检查点哈希验证；提示词为当前标准模板。", "当时实际抽取格式、生成参数、工具选择和重试纠错消息未保存。"]
+            except GraphError as exc:
+                detail["can_skip"] = detail["can_undo"] = False
+                detail["reconstruction_limits"] = [str(exc)]
+        elif detail["request"] is None:
+            detail["reconstruction_limits"] = ["此历史请求未保存内容，无法可靠还原。"]
+        return detail
+
+    def skip_units(self, novel_id, job_id, body, *, preview=False, undo=False):
+        self._available()
+        with self.lock:
+            locations = {uid: self._request_window(novel_id, body.graph_version, uid)[1] for uid in dict.fromkeys(body.unit_ids)}
+            result = self.journal.decisions(novel_id, job_id, body.graph_version, locations,
+                                            action="undo" if undo else "skip", reason=body.reason, preview=preview)
+            if preview:
+                return result
+            # Deliberately do not enqueue model work here.
+            try:
+                config = self._config()
+            except GraphError:
+                config = None
+            return {"coverage": result, "job": self.job_payload(self.storage.job(novel_id, job_id), self.novels.get(novel_id), config)}
+
+    def coverage(self, novel_id, version=None, offset=0, limit=20):
+        self._available()
+        self.novels.get(novel_id)
+        version = version or self.storage.active(novel_id)
+        with self.storage.connect() as db:
+            if not db.execute("SELECT 1 FROM graph_versions WHERE novel_id=? AND version=?", (novel_id, version)).fetchone():
+                raise GraphError("graph_object_not_found", "图谱版本不存在。", 404)
+        return self.storage.coverage(version, offset, limit)
 
     def skip_correction(self, novel_id, version, correction_id):
         self._available()
@@ -467,6 +571,10 @@ class KnowledgeGraphService:
                     attempt = uuid.uuid4().hex
                     last_attempt = attempt
                     service.storage.start_attempt(attempt, job["version"], unit_id)
+                    service.journal.start(attempt, {"model": job["model_snapshot"]["model_name"],
+                        "messages": convert_to_openai_messages(messages), "tools": [convert_to_openai_tool(schema)],
+                        "tool_choice": {"type": "function", "function": {"name": schema.__name__}},
+                        "parameters": job["model_snapshot"]["parameters"], "schema_name": schema.__name__})
                     started = time.monotonic()
                     try:
                         response = runnable.invoke(messages)
@@ -498,10 +606,12 @@ class KnowledgeGraphService:
                         service._wait_for_retry(job, min(2 ** timeout_attempts, 4))
                         timeout_attempts += 1
                         continue
+                    model_elapsed = time.monotonic() - started
+                    service.journal.response(attempt, response)
                     from novel_agent.runtime.tracing import model_usage_event
-                    usage = model_usage_event(response, "graph_" + job["phase"], time.monotonic() - started)
+                    usage = model_usage_event(response, "graph_" + job["phase"], model_elapsed)
                     limited = response_output_limited(response)
-                    service.storage.finish_attempt(attempt, (time.monotonic() - started) * 1000, usage=usage,
+                    service.storage.finish_attempt(attempt, model_elapsed * 1000, usage=usage,
                         error_code="graph_model_output_limit" if limited else None)
                     if limited:
                         raise GraphOutputLimitError()
@@ -551,6 +661,9 @@ class KnowledgeGraphService:
         if expected != self._fingerprint(item, config):
             raise GraphError("graph_fingerprint_changed", "配置已变化，请重建。")
         graph_config = replace(config, request_timeout_seconds=graph_request_timeout_seconds(config.request_timeout_seconds))
+        job["model_snapshot"] = {"model_name": graph_config.model_name, "parameters": {
+            "temperature": graph_config.temperature, "max_output_tokens": graph_max_output_tokens(),
+            "thinking_mode": graph_config.thinking_mode, "timeout_seconds": graph_config.request_timeout_seconds}}
         local = threading.local()
 
         def get_model():
@@ -589,6 +702,8 @@ class KnowledgeGraphService:
         def extract(w, sequence):
             self._check_stop(job)
             saved = self.storage.unit(job["version"], w.unit_id)
+            if saved and saved["status"] == "skipped":
+                return
             if saved and saved["status"] == "completed":
                 local.batches.append(saved["result"])
                 return

@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .models import GraphError
 from .ontology import digest, normalize
+from .journal import JOURNAL_SCHEMA, coverage_summary, refresh_coverage
 
 
 def now() -> str:
@@ -146,7 +147,7 @@ CREATE TABLE graph_evidence_spans (
  section_order INTEGER NOT NULL, payload TEXT NOT NULL,
  PRIMARY KEY(version,group_id,span_index),
  FOREIGN KEY(version,group_id) REFERENCES graph_evidence_groups(version,group_id) ON DELETE CASCADE);
-""" + PHASE_SCHEMA + ";\n" + IDENTITY_SCHEMA + REVISION_SCHEMA + RECOVERY_SCHEMA + "\nPRAGMA user_version=5;\nCOMMIT;\n"
+""" + PHASE_SCHEMA + ";\n" + IDENTITY_SCHEMA + REVISION_SCHEMA + RECOVERY_SCHEMA + JOURNAL_SCHEMA + "\nPRAGMA user_version=6;\nCOMMIT;\n"
 
 
 class GraphStorage:
@@ -203,7 +204,7 @@ class GraphStorage:
                     if statement.strip():
                         db.execute(statement)
                 db.execute("PRAGMA user_version=3")
-            elif version not in {3, 4, 5}:
+            elif version not in {3, 4, 5, 6}:
                 raise GraphError("graph_storage_unavailable", "图谱数据库版本不兼容。", 503)
             if version in {1, 2, 3}:
                 if not db.in_transaction:
@@ -229,6 +230,13 @@ class GraphStorage:
                     db.execute("INSERT INTO graph_unit_recovery(version,unit_id,phase,cycle,failed,error_json,updated_at) VALUES(?,?,?,0,1,?,?)",
                                (unit["version"], unit["unit_id"], phase,
                                 encode({"code": code, "summary": SUMMARIES[code], "fatal": False, "retryable": True}), now()))
+            if version in {1, 2, 3, 4, 5}:
+                if not db.in_transaction:
+                    db.execute("BEGIN IMMEDIATE")
+                for statement in JOURNAL_SCHEMA.split(";"):
+                    if statement.strip():
+                        db.execute(statement)
+                db.execute("PRAGMA user_version=6")
             # Preserve published legacy snapshots without inventing lost merges.
             previous = {}
             for row in db.execute("SELECT * FROM graph_versions WHERE state IN ('published','superseded','invalid') ORDER BY COALESCE(published_at,created_at),rowid").fetchall():
@@ -431,17 +439,27 @@ class GraphStorage:
         with self.connect() as db:
             db.execute("UPDATE graph_unit_recovery SET failed=0 WHERE version=? AND unit_id=?", (version, unit_id))
 
-    def failures(self, version, offset=0, limit=20):
+    def failures(self, version, offset=0, limit=20, include_skipped=False):
         with self.connect() as db:
+            condition = "(r.failed=1 OR (? AND EXISTS (SELECT 1 FROM graph_units u WHERE u.version=r.version AND u.unit_id=r.unit_id AND u.status='skipped')))"
             rows = db.execute("SELECT r.*, (SELECT COUNT(*) FROM graph_attempts a WHERE a.version=r.version AND a.unit_id=r.unit_id) attempts "
-                              "FROM graph_unit_recovery r WHERE version=? AND failed=1 ORDER BY updated_at DESC,unit_id LIMIT ? OFFSET ?",
-                              (version, limit, offset)).fetchall()
-            total = db.execute("SELECT COUNT(*) FROM graph_unit_recovery WHERE version=? AND failed=1", (version,)).fetchone()[0]
+                              ", (SELECT attempt_id FROM graph_attempts a WHERE a.version=r.version AND a.unit_id=r.unit_id ORDER BY rowid DESC LIMIT 1) latest_attempt_id "
+                              "FROM graph_unit_recovery r WHERE version=? AND " + condition + " ORDER BY updated_at DESC,unit_id LIMIT ? OFFSET ?",
+                              (version, include_skipped, limit, offset)).fetchall()
+            total = db.execute("SELECT COUNT(*) FROM graph_unit_recovery r WHERE version=? AND " + condition, (version, include_skipped)).fetchone()[0]
         return {"items": [{"unit_id": row["unit_id"], "phase": row["phase"], "attempts": row["attempts"],
                            "round": row["round"], "updated_at": row["updated_at"],
+                           "latest_attempt_id": row["latest_attempt_id"], "disposition": "pending" if row["failed"] else "skipped",
                            "location": json.loads(row["location_json"]) if row["location_json"] else None,
                            "error": json.loads(row["error_json"])} for row in rows],
                 "offset": offset, "limit": limit, "total": total}
+
+    def coverage(self, version, offset=0, limit=20):
+        with self.connect() as db:
+            row = db.execute("SELECT counts_json FROM graph_versions WHERE version=?", (version,)).fetchone()
+            counts = json.loads(row[0]) if row else {}
+        ranges = counts.get("skipped_ranges", [])
+        return {**coverage_summary(counts), "items": ranges[offset:offset + limit], "offset": offset, "limit": limit, "total": len(ranges)}
 
     @retry_busy
     def materialize(self, version: str, entities: list[dict], relations: list[dict]):
@@ -476,7 +494,7 @@ class GraphStorage:
     @retry_busy
     def publish(self, novel_id: str, version: str, job_id: str) -> bool:
         with self.connect() as db:
-            if (db.execute("SELECT 1 FROM graph_units WHERE version=? AND status NOT IN ('completed','split') LIMIT 1", (version,)).fetchone()
+            if (db.execute("SELECT 1 FROM graph_units WHERE version=? AND status NOT IN ('completed','split','skipped') LIMIT 1", (version,)).fetchone()
                     or db.execute("SELECT 1 FROM graph_unit_recovery WHERE version=? AND failed=1 LIMIT 1", (version,)).fetchone()):
                 raise GraphError("graph_units_pending", "存在未完成批次，无法发布图谱。")
             row = db.execute("SELECT stop_requested FROM graph_jobs WHERE job_id=?", (job_id,)).fetchone()
@@ -484,8 +502,13 @@ class GraphStorage:
                 return False
             if not db.execute("SELECT 1 FROM graph_versions WHERE novel_id=? AND version=? AND state='staging'", (novel_id, version)).fetchone():
                 raise ValueError("graph_version_not_staging")
-            if db.execute("SELECT 1 FROM graph_units WHERE version=? AND status NOT IN ('completed','split') LIMIT 1", (version,)).fetchone():
+            if db.execute("SELECT 1 FROM graph_units WHERE version=? AND status NOT IN ('completed','split','skipped') LIMIT 1", (version,)).fetchone():
                 raise ValueError("graph_units_incomplete")
+            if db.execute("SELECT 1 FROM graph_units u WHERE version=? AND status='skipped' AND NOT EXISTS "
+                          "(SELECT 1 FROM graph_unit_decisions d WHERE d.version=u.version AND d.unit_id=u.unit_id AND d.input_hash=u.input_hash AND d.action='skip' "
+                          "AND d.decision_id=(SELECT MAX(x.decision_id) FROM graph_unit_decisions x WHERE x.version=u.version AND x.unit_id=u.unit_id)) LIMIT 1", (version,)).fetchone():
+                raise GraphError("graph_skip_conflict", "跳过批次缺少有效的人工处理记录，无法发布。")
+            refresh_coverage(db, version)
             if db.execute("PRAGMA foreign_key_check").fetchone():
                 raise ValueError("graph_foreign_key_failed")
             if db.execute("SELECT 1 FROM graph_source_mentions m WHERE m.version=? AND m.status='resolved' AND NOT EXISTS (SELECT 1 FROM graph_entities e WHERE e.version=m.version AND e.entity_id=m.entity_id) LIMIT 1", (version,)).fetchone():

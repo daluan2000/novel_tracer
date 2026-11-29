@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import sqlite3
-from typing import Annotated
+from datetime import datetime
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Query
 from fastapi.responses import JSONResponse
 
-from novel_agent.corpus.knowledge_graph.models import BuildRequest, GraphError, MergeEntitiesRequest, RevisionRequest
+from novel_agent.corpus.knowledge_graph.models import BuildRequest, GraphError, MergeEntitiesRequest, RevisionRequest, SkipUnitsRequest
 
 
 def graph_router(service):
@@ -52,8 +53,43 @@ def graph_router(service):
         return call(lambda: service.stop(novel_id, job_id))
 
     @router.get("/builds/{job_id}/failures")
-    def failures(novel_id: str, job_id: str, offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=100)):
-        return call(lambda: service.failures(novel_id, job_id, offset, limit))
+    def failures(novel_id: str, job_id: str, offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=100), include_skipped: bool = False):
+        return call(lambda: service.failures(novel_id, job_id, offset, limit, include_skipped))
+
+    @router.get("/builds")
+    def builds(novel_id: str, offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=100)):
+        return call(lambda: service.request_builds(novel_id, offset, limit))
+
+    @router.get("/requests")
+    def requests(novel_id: str, job_id: str | None = None,
+                 status: Literal["started", "completed", "failed", "interrupted"] | None = None,
+                 phase: Literal["extracting", "cataloging", "linking", "auditing", "resolving"] | None = None,
+                 unit_id: str | None = Query(None, max_length=150), error_code: str | None = Query(None, max_length=150),
+                 started_after: datetime | None = None, started_before: datetime | None = None,
+                 offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=100)):
+        return call(lambda: service.requests(novel_id, job_id=job_id, status=status, phase=phase, unit_id=unit_id,
+            error_code=error_code, started_after=started_after.isoformat() if started_after else None,
+            started_before=started_before.isoformat() if started_before else None, offset=offset, limit=limit))
+
+    @router.get("/requests/{attempt_id}")
+    def request_detail(novel_id: str, attempt_id: str):
+        return call(lambda: service.request_detail(novel_id, attempt_id))
+
+    @router.post("/builds/{job_id}/skips/preview")
+    def skip_preview(novel_id: str, job_id: str, body: SkipUnitsRequest):
+        return call(lambda: service.skip_units(novel_id, job_id, body, preview=True))
+
+    @router.post("/builds/{job_id}/skips")
+    def skip(novel_id: str, job_id: str, body: SkipUnitsRequest):
+        return call(lambda: service.skip_units(novel_id, job_id, body))
+
+    @router.post("/builds/{job_id}/skips/undo")
+    def undo_skip(novel_id: str, job_id: str, body: SkipUnitsRequest):
+        return call(lambda: service.skip_units(novel_id, job_id, body, undo=True))
+
+    @router.get("/coverage")
+    def coverage(novel_id: str, version: str | None = None, offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=100)):
+        return call(lambda: service.coverage(novel_id, version, offset, limit))
 
     @router.get("/history")
     def history(novel_id: str, offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=100)):

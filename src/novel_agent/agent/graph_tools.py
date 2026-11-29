@@ -36,7 +36,10 @@ def bounded_payload(payload: dict, budget: int = 12000) -> str:
 def build_graph_tools(reader):
     def run(operation):
         try:
-            return bounded_payload(operation())
+            payload = operation()
+            if payload.get("source_complete") is False:
+                payload["coverage_note"] = "此图谱含人工跳过的原文范围；未查到关系不能证明原文不存在该关系，请结合原文检索。"
+            return bounded_payload(payload)
         except (GraphError, KeyError, ValueError, sqlite3.Error):
             return json.dumps({"error": "图谱查询不可用或参数无效，请改用原文检索。", "graph_version": reader.graph_version}, ensure_ascii=False)
 

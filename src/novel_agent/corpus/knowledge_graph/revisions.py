@@ -8,6 +8,7 @@ from collections import Counter, defaultdict
 from .models import GraphError
 from .ontology import SYMMETRIC, digest, normalize
 from .storage import encode, now, retry_busy
+from .journal import coverage_summary
 
 
 def mention_key(mention, kind):
@@ -155,6 +156,7 @@ class GraphRevisions:
                 items.append({"version": row["version"], "parent_version": row["parent_version"], "operation": row["operation"],
                     "created_at": row["created_at"], "details": json.loads(row["details"]), "restored_from": row["restored_from"],
                     "entity_count": counts.get("entity_count", 0), "relation_count": counts.get("relation_count", 0),
+                    "coverage": coverage_summary(counts),
                     "current": row["version"] == active, "can_restore": compatible and row["version"] != active,
                     "restore_blocked_reason": None if compatible else "正文或原文位置映射已变化，无法恢复此版本"})
         return {"items": items, "total": total, "offset": offset, "limit": limit, "graph_version": active}

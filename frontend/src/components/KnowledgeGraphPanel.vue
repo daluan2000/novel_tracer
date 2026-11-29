@@ -7,6 +7,7 @@ import { useKnowledgeGraph } from '../composables/useKnowledgeGraph'
 import KnowledgeGraphCanvas from './KnowledgeGraphCanvas.vue'
 import GraphEdits from './GraphEdits.vue'
 import GraphBuildPage from './GraphBuildPage.vue'
+import GraphCoverageNotice from './GraphCoverageNotice.vue'
 import InspectorPane from './InspectorPane.vue'
 import PanelDrawer from './PanelDrawer.vue'
 import type { GraphSection } from '../navigation'
@@ -159,6 +160,7 @@ onBeforeUnmount(() => { disposed = true; chapterSequence++; evidenceSequence++; 
     <p v-if="error" class="global-error" role="alert">{{ error }}</p>
     <div v-if="!status" class="empty-state" role="status"><p>正在读取图谱状态…</p><button v-if="error" class="button secondary" @click="graph.refresh()">重新加载</button></div>
     <template v-if="status">
+      <GraphCoverageNotice v-if="section !== 'build'" :novel-id="novelId" :version="status.active_version || ''" :coverage="status.coverage" :active="active" />
       <GraphBuildPage v-show="section === 'build'" :status="status" :busy="busy" :running="running" :novel-id="novelId" :active="active && section === 'build'" @build="graph.build" @stop="graph.stop" @refresh="graph.refresh" />
       <GraphEdits :novel-id="novelId" :version="status.active_version || ''" :root="root" :running="running" :pending-corrections="status.revision?.pending_corrections || 0" :section="section === 'history' ? 'history' : 'entities'" :active="active && (section === 'history' || section === 'entities')" @changed="graph.refresh()"><template #unresolved>      <section class="graph-unresolved"><div class="workspace-toolbar"><strong>待确认的原文提及</strong><span class="toolbar-hint">身份尚未确定的原文记录</span></div>
         <p>这里保留尚无法确定身份的称呼及原文，相关事实暂不进入正式图谱。</p>
