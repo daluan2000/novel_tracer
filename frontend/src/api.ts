@@ -10,7 +10,7 @@ import type {
   SectionPage,
 } from './types'
 import type { GraphFilters, GraphGroup, GraphNode, GraphPage, GraphResult, GraphStatus, GraphJob, GraphUnresolved, GraphHistory,
-  GraphMergeRequest, GraphMergePreview, GraphCorrection, GraphMutation } from './graphTypes'
+  GraphMergeRequest, GraphMergePreview, GraphCorrection, GraphMutation, GraphFailurePage } from './graphTypes'
 
 export class ApiError extends Error {
   constructor(
@@ -49,6 +49,8 @@ function graphParams(version: string, filters: GraphFilters = {}, extra: Record<
 }
 const graphBase = (id: string) => `/api/novels/${encodeURIComponent(id)}/graph`
 export const graphApi = {
+  failures: (id: string, jobId: string, offset = 0) => request<GraphFailurePage>(
+    `${graphBase(id)}/builds/${encodeURIComponent(jobId)}/failures?offset=${offset}&limit=20`),
   history: (id: string, offset = 0) => request<GraphHistory>(`${graphBase(id)}/history?offset=${offset}&limit=20`),
   previewMerge: (id: string, body: GraphMergeRequest) => request<GraphMergePreview>(`${graphBase(id)}/merges/preview`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),

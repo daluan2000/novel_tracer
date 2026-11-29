@@ -142,7 +142,8 @@ def _card(key, mentions):
 
 
 def build_catalog(batches, version, invoke, checkpoint, event, *, minimum=3, concurrency=4,
-                  check=lambda: None, on_error=lambda: None, on_phase=lambda _: None):
+                  check=lambda: None, on_error=lambda: None, on_phase=lambda _: None, map_units=parallel_map,
+                  phase_barrier=lambda: None):
     inventory = collect_inventory(batches)
     by_name, groups = candidate_groups(inventory)
     decisions, profiles = [], {}
@@ -154,6 +155,8 @@ def build_catalog(batches, version, invoke, checkpoint, event, *, minimum=3, con
             try:
                 response = invoke(uid, schema, prompt, payload)
             except Exception as exc:
+                if getattr(exc, "details", {}).get("fatal") or getattr(exc, "details", {}).get("retryable") is False:
+                    raise
                 seen, error, capacity = set(), exc, False
                 while error is not None and id(error) not in seen:
                     seen.add(id(error))
@@ -303,7 +306,7 @@ def build_catalog(batches, version, invoke, checkpoint, event, *, minimum=3, con
         else:
             response = request(uid, CatalogDecision, CATALOG_PROMPT, payload)
         return uid, payload, response
-    results = parallel_map(initial, groups, concurrency, check=check, on_error=on_error)
+    results = map_units(initial, groups, concurrency, check=check, on_error=on_error)
     for uid, payload, response in results:
         for eid, profile in validate(response, payload, uid).items():
             if eid in profiles:
@@ -346,6 +349,7 @@ def build_catalog(batches, version, invoke, checkpoint, event, *, minimum=3, con
     for round_no in range(2):
         changed = False
         index = 0
+        failed_footprint = set()
         while index < len(groups):
             tasks, reserved = [], set()
             while index < len(groups) and len(tasks) < concurrency:
@@ -357,6 +361,9 @@ def build_catalog(batches, version, invoke, checkpoint, event, *, minimum=3, con
                 # Finish earlier reviews before even deciding whether a dependent
                 # group needs review, so its payload matches serial execution.
                 footprint = set(keys) | covered
+                if footprint & failed_footprint:
+                    index += 1
+                    continue
                 if footprint & reserved:
                     break
                 index += 1
@@ -373,8 +380,16 @@ def build_catalog(batches, version, invoke, checkpoint, event, *, minimum=3, con
                 uid = f"audit:{round_no}:" + digest(keys)[:24]
                 tasks.append((keys, involved, payload, uid))
                 reserved.update(footprint)
-            for keys, involved, payload, uid, response in parallel_map(
-                    review, tasks, concurrency, check=check, on_error=on_error):
+            # Failed neighborhoods block dependent reviews, while disjoint ones
+            # can finish and checkpoint before this phase's completeness barrier.
+            options = {"defer_barrier": True} if map_units is not parallel_map else {}
+            reviewed = map_units(review, tasks, concurrency, check=check, on_error=on_error, **options)
+            successful = {result[3] for result in reviewed}
+            for keys, involved, _, uid in tasks:
+                if uid not in successful:
+                    failed_footprint.update(keys)
+                    failed_footprint.update((p["type"], normalize(f["name"])) for p in involved for f in p["name_forms"])
+            for keys, involved, payload, uid, response in reviewed:
                 replacement = validate(response, payload, uid)
                 # Commit in source group order, retaining forms outside this
                 # neighborhood only when their identity anchor survives.
@@ -392,6 +407,7 @@ def build_catalog(batches, version, invoke, checkpoint, event, *, minimum=3, con
                     if old[eid]["name"] in replaced_names:
                         profiles.pop(eid, None)
                 profiles.update(replacement)
+        phase_barrier()
         if not changed:
             break
 
@@ -452,7 +468,7 @@ def build_catalog(batches, version, invoke, checkpoint, event, *, minimum=3, con
                               "reason": "contextual_binding", "supporting_mentions": sorted({decision.mention_id, *decision.supporting_mentions})})
         return valid
     blocks = [ambiguous[i:i + 16] for i in range(0, len(ambiguous), 16)]
-    for result in parallel_map(bind_block, blocks, concurrency, check=check, on_error=on_error):
+    for result in map_units(bind_block, blocks, concurrency, check=check, on_error=on_error):
         for binding in result:
             bindings[binding["mention_id"]] = binding
 
@@ -489,7 +505,7 @@ def build_catalog(batches, version, invoke, checkpoint, event, *, minimum=3, con
                              "reason": "context_conflict", "supporting_mentions": []}
         def review_binding(mid):
             return bind_block([mid], review=True, hints={mid: scoped[mid]})
-        for result in parallel_map(review_binding, scoped, concurrency, check=check, on_error=on_error):
+        for result in map_units(review_binding, scoped, concurrency, check=check, on_error=on_error):
             for binding in result:
                 bindings[binding["mention_id"]] = binding
 

@@ -25,6 +25,9 @@ def local_fixture_path() -> Callable[[str], Path]:
 def isolate_runtime_data(monkeypatch, tmp_path) -> None:
     """Keep tests isolated and ensure they never call a paid embedding API."""
 
+    # Local provider settings must not change test defaults or retry budgets.
+    monkeypatch.setattr("novel_agent.runtime.config.load_dotenv", lambda: None)
+    monkeypatch.setenv("NOVEL_AGENT_STRUCTURED_RETRIES", "2")
     monkeypatch.setenv("EMBEDDING_MODEL", "")
     monkeypatch.setenv("NOVEL_AGENT_DATA_DIR", str(tmp_path / "runtime-data"))
 

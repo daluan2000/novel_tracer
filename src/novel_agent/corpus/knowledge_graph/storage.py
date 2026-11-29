@@ -67,6 +67,20 @@ CREATE TABLE IF NOT EXISTS graph_build_bases (
  parent_version TEXT REFERENCES graph_versions(version), corrections TEXT NOT NULL DEFAULT '[]');
 """
 
+RECOVERY_SCHEMA = """
+ALTER TABLE graph_jobs ADD COLUMN recovery_cycle INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE graph_jobs ADD COLUMN recovery_state TEXT NOT NULL DEFAULT 'processing';
+ALTER TABLE graph_attempts ADD COLUMN details_json TEXT;
+ALTER TABLE graph_events ADD COLUMN details_json TEXT;
+CREATE TABLE graph_unit_recovery (
+ version TEXT NOT NULL REFERENCES graph_versions(version), unit_id TEXT NOT NULL,
+ phase TEXT NOT NULL, cycle INTEGER NOT NULL, round INTEGER NOT NULL DEFAULT 0,
+ requests INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0,
+ error_json TEXT, location_json TEXT, updated_at TEXT NOT NULL,
+ PRIMARY KEY(version,unit_id));
+CREATE INDEX graph_failed_units ON graph_unit_recovery(version,failed,updated_at);
+"""
+
 SCHEMA = """
 BEGIN IMMEDIATE;
 CREATE TABLE graph_versions (
@@ -132,7 +146,7 @@ CREATE TABLE graph_evidence_spans (
  section_order INTEGER NOT NULL, payload TEXT NOT NULL,
  PRIMARY KEY(version,group_id,span_index),
  FOREIGN KEY(version,group_id) REFERENCES graph_evidence_groups(version,group_id) ON DELETE CASCADE);
-""" + PHASE_SCHEMA + ";\n" + IDENTITY_SCHEMA + REVISION_SCHEMA + "\nPRAGMA user_version=4;\nCOMMIT;\n"
+""" + PHASE_SCHEMA + ";\n" + IDENTITY_SCHEMA + REVISION_SCHEMA + RECOVERY_SCHEMA + "\nPRAGMA user_version=5;\nCOMMIT;\n"
 
 
 class GraphStorage:
@@ -189,7 +203,7 @@ class GraphStorage:
                     if statement.strip():
                         db.execute(statement)
                 db.execute("PRAGMA user_version=3")
-            elif version not in {3, 4}:
+            elif version not in {3, 4, 5}:
                 raise GraphError("graph_storage_unavailable", "图谱数据库版本不兼容。", 503)
             if version in {1, 2, 3}:
                 if not db.in_transaction:
@@ -198,6 +212,23 @@ class GraphStorage:
                     if statement.strip():
                         db.execute(statement)
                 db.execute("PRAGMA user_version=4")
+            if version in {1, 2, 3, 4}:
+                if not db.in_transaction:
+                    db.execute("BEGIN IMMEDIATE")
+                for statement in RECOVERY_SCHEMA.split(";"):
+                    if statement.strip():
+                        db.execute(statement)
+                db.execute("PRAGMA user_version=5")
+                # Legacy requests did not retain provider details. Expose their
+                # pending units without pretending that the lost cause is known.
+                from .recovery import SUMMARIES
+                for unit in db.execute("SELECT u.* FROM graph_units u WHERE status='pending' AND EXISTS "
+                                       "(SELECT 1 FROM graph_attempts a WHERE a.version=u.version AND a.unit_id=u.unit_id AND a.status='failed')").fetchall():
+                    phase = {"extract": "extracting", "cataloging": "cataloging", "linking": "linking", "auditing": "auditing"}.get(unit["kind"], "resolving")
+                    code = "graph_model_request_failed"
+                    db.execute("INSERT INTO graph_unit_recovery(version,unit_id,phase,cycle,failed,error_json,updated_at) VALUES(?,?,?,0,1,?,?)",
+                               (unit["version"], unit["unit_id"], phase,
+                                encode({"code": code, "summary": SUMMARIES[code], "fatal": False, "retryable": True}), now()))
             # Preserve published legacy snapshots without inventing lost merges.
             previous = {}
             for row in db.execute("SELECT * FROM graph_versions WHERE state IN ('published','superseded','invalid') ORDER BY COALESCE(published_at,created_at),rowid").fetchall():
@@ -247,7 +278,7 @@ class GraphStorage:
 
     @retry_busy
     def update_job(self, job_id: str, **fields):
-        allowed = {"status", "phase", "error_code", "stop_requested", "elapsed_seconds"}
+        allowed = {"status", "phase", "error_code", "stop_requested", "elapsed_seconds", "recovery_state"}
         if not fields.keys() <= allowed:
             raise ValueError("invalid_job_update")
         fields["updated_at"] = now()
@@ -255,9 +286,10 @@ class GraphStorage:
             db.execute("UPDATE graph_jobs SET " + ",".join(f"{k}=?" for k in fields) + " WHERE job_id=?", [*fields.values(), job_id])
 
     @retry_busy
-    def event(self, job_id: str, code: str, level: str = "info"):
+    def event(self, job_id: str, code: str, level: str = "info", details: dict | None = None):
         with self.connect() as db:
-            db.execute("INSERT INTO graph_events(job_id,code,level,created_at) VALUES(?,?,?,?)", (job_id, code, level, now()))
+            db.execute("INSERT INTO graph_events(job_id,code,level,created_at,details_json) VALUES(?,?,?,?,?)",
+                       (job_id, code, level, now(), encode(details) if details else None))
 
     def unit(self, version: str, unit_id: str) -> dict | None:
         with self.connect() as db:
@@ -268,6 +300,8 @@ class GraphStorage:
     def save_unit(self, version: str, unit_id: str, kind: str, sequence: int, input_hash: str, result: dict, status="completed"):
         with self.connect() as db:
             db.execute("INSERT OR REPLACE INTO graph_units VALUES(?,?,?,?,?,?,?)", (version, unit_id, kind, sequence, input_hash, status, encode(result)))
+            if status in {"completed", "extracted", "split"}:
+                db.execute("UPDATE graph_unit_recovery SET failed=0 WHERE version=? AND unit_id=?", (version, unit_id))
 
     @retry_busy
     def save_predictions(self, version: str, records):
@@ -324,19 +358,90 @@ class GraphStorage:
             if candidate_counts is not None:
                 metadata["candidate_counts"] = candidate_counts
             db.execute("UPDATE graph_units SET status='split',result_json=? WHERE version=? AND unit_id=?", (encode(metadata), version, unit_id))
+            db.execute("UPDATE graph_unit_recovery SET failed=0 WHERE version=? AND unit_id=?", (version, unit_id))
             for child_id, input_hash in children:
                 db.execute("INSERT OR IGNORE INTO graph_units VALUES(?,?,?,?,?,'pending','{}')", (version, child_id, "extract", sequence, input_hash))
 
     @retry_busy
     def start_attempt(self, attempt_id: str, version: str, unit_id: str):
         with self.connect() as db:
-            db.execute("INSERT INTO graph_attempts(attempt_id,version,unit_id,status) VALUES(?,?,?,'started')", (attempt_id, version, unit_id))
+            recovery = db.execute("SELECT phase,round,requests FROM graph_unit_recovery WHERE version=? AND unit_id=?", (version, unit_id)).fetchone()
+            details = {"started_at": now(), **(dict(recovery) if recovery else {})}
+            db.execute("INSERT INTO graph_attempts(attempt_id,version,unit_id,status,details_json) VALUES(?,?,?,'started',?)",
+                       (attempt_id, version, unit_id, encode(details)))
 
     @retry_busy
-    def finish_attempt(self, attempt_id: str, elapsed_ms: float, usage: dict | None = None, error_code: str | None = None):
+    def finish_attempt(self, attempt_id: str, elapsed_ms: float, usage: dict | None = None, error_code: str | None = None, details: dict | None = None):
         with self.connect() as db:
-            db.execute("UPDATE graph_attempts SET status=?,usage_json=?,elapsed_ms=?,error_code=? WHERE attempt_id=?",
-                ("failed" if error_code else "completed", encode(usage) if usage is not None else None, elapsed_ms, error_code, attempt_id))
+            prior = db.execute("SELECT details_json FROM graph_attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
+            details = {**(json.loads(prior[0]) if prior and prior[0] else {}), **(details or {}), "finished_at": now()}
+            db.execute("UPDATE graph_attempts SET status=?,usage_json=?,elapsed_ms=?,error_code=?,details_json=? WHERE attempt_id=?",
+                ("failed" if error_code else "completed", encode(usage) if usage is not None else None, elapsed_ms,
+                 error_code, encode(details), attempt_id))
+
+    @retry_busy
+    def prepare_request(self, job, unit_id, location=None):
+        """Persist budgets before dispatch, including failed units surviving restarts."""
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM graph_unit_recovery WHERE version=? AND unit_id=?",
+                             (job["version"], unit_id)).fetchone()
+            supplement = db.execute("SELECT recovery_state FROM graph_jobs WHERE job_id=?", (job["job_id"],)).fetchone()[0] == "supplementing"
+            if row is None:
+                db.execute("INSERT INTO graph_unit_recovery(version,unit_id,phase,cycle,location_json,updated_at) VALUES(?,?,?,?,?,?)",
+                           (job["version"], unit_id, job["phase"], job.get("recovery_cycle", 0), encode(location), now()))
+            elif row["cycle"] != job.get("recovery_cycle", 0):
+                db.execute("UPDATE graph_unit_recovery SET cycle=?,round=0,requests=0,failed=0 WHERE version=? AND unit_id=?",
+                           (job.get("recovery_cycle", 0), job["version"], unit_id))
+            elif row["failed"]:
+                details = json.loads(row["error_json"])
+                if not supplement or row["round"] >= 1 or not details["retryable"]:
+                    return {**details, "recorded": True}
+                db.execute("UPDATE graph_unit_recovery SET round=1,requests=0,failed=0 WHERE version=? AND unit_id=?",
+                           (job["version"], unit_id))
+            row = db.execute("SELECT requests FROM graph_unit_recovery WHERE version=? AND unit_id=?", (job["version"], unit_id)).fetchone()
+            if row[0] >= 8:
+                from .recovery import SUMMARIES
+                return {"code": "graph_request_budget_exhausted", "summary": SUMMARIES["graph_request_budget_exhausted"],
+                        "fatal": False, "retryable": True}
+            db.execute("UPDATE graph_unit_recovery SET requests=requests+1,updated_at=? WHERE version=? AND unit_id=?",
+                       (now(), job["version"], unit_id))
+        return None
+
+    @retry_busy
+    def annotate_attempt_failure(self, attempt_id, details):
+        """Mark a schema-invalid response without losing its paid usage or timing."""
+        with self.connect() as db:
+            row = db.execute("SELECT details_json FROM graph_attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
+            if row:
+                metadata = {**(json.loads(row[0]) if row[0] else {}), **details}
+                db.execute("UPDATE graph_attempts SET status='failed',error_code=?,details_json=? WHERE attempt_id=?",
+                           (details["code"], encode(metadata), attempt_id))
+
+    @retry_busy
+    def record_failure(self, job, unit_id, details):
+        with self.connect() as db:
+            db.execute("UPDATE graph_unit_recovery SET failed=1,error_json=?,updated_at=? WHERE version=? AND unit_id=?",
+                       (encode(details), now(), job["version"], unit_id))
+            db.execute("INSERT INTO graph_events(job_id,code,level,created_at,details_json) VALUES(?,?,?,?,?)",
+                       (job["job_id"], "graph_unit_deferred", "error", now(), encode({**details, "unit_id": unit_id, "phase": job["phase"]})))
+
+    @retry_busy
+    def clear_failure(self, version, unit_id):
+        with self.connect() as db:
+            db.execute("UPDATE graph_unit_recovery SET failed=0 WHERE version=? AND unit_id=?", (version, unit_id))
+
+    def failures(self, version, offset=0, limit=20):
+        with self.connect() as db:
+            rows = db.execute("SELECT r.*, (SELECT COUNT(*) FROM graph_attempts a WHERE a.version=r.version AND a.unit_id=r.unit_id) attempts "
+                              "FROM graph_unit_recovery r WHERE version=? AND failed=1 ORDER BY updated_at DESC,unit_id LIMIT ? OFFSET ?",
+                              (version, limit, offset)).fetchall()
+            total = db.execute("SELECT COUNT(*) FROM graph_unit_recovery WHERE version=? AND failed=1", (version,)).fetchone()[0]
+        return {"items": [{"unit_id": row["unit_id"], "phase": row["phase"], "attempts": row["attempts"],
+                           "round": row["round"], "updated_at": row["updated_at"],
+                           "location": json.loads(row["location_json"]) if row["location_json"] else None,
+                           "error": json.loads(row["error_json"])} for row in rows],
+                "offset": offset, "limit": limit, "total": total}
 
     @retry_busy
     def materialize(self, version: str, entities: list[dict], relations: list[dict]):
@@ -371,6 +476,9 @@ class GraphStorage:
     @retry_busy
     def publish(self, novel_id: str, version: str, job_id: str) -> bool:
         with self.connect() as db:
+            if (db.execute("SELECT 1 FROM graph_units WHERE version=? AND status NOT IN ('completed','split') LIMIT 1", (version,)).fetchone()
+                    or db.execute("SELECT 1 FROM graph_unit_recovery WHERE version=? AND failed=1 LIMIT 1", (version,)).fetchone()):
+                raise GraphError("graph_units_pending", "存在未完成批次，无法发布图谱。")
             row = db.execute("SELECT stop_requested FROM graph_jobs WHERE job_id=?", (job_id,)).fetchone()
             if row[0]:
                 return False

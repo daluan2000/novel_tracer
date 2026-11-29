@@ -39,8 +39,10 @@ export interface GraphJob {
   status: 'queued' | 'building' | 'stopping' | 'completed' | 'failed' | 'stopped'
   phase: 'extracting' | 'resolving' | 'cataloging' | 'linking' | 'auditing' | 'materializing' | 'publishing'
   stop_requested: boolean; can_resume: boolean; error_code: string | null
-  extraction: { completed: number; total: number; cached?: number }; resolution: { completed: number; total: number }
-  catalog?: { completed: number; total: number }; binding?: { completed: number; total: number }; audit?: { completed: number; total: number }
+  novel_id?: string; failed_unit_count?: number; interruption_count?: number
+  recovery_state?: 'processing' | 'supplementing' | 'blocked'; latest_error?: GraphRequestError | null
+  extraction: GraphProgress; resolution: GraphProgress
+  catalog?: GraphProgress; binding?: GraphProgress; audit?: GraphProgress
   entity_count: number; relation_count: number; elapsed_seconds: number
   phase_elapsed_seconds?: Partial<Record<GraphJob['phase'], number>>
   phase_model_seconds?: Partial<Record<GraphJob['phase'], number>>
@@ -48,6 +50,17 @@ export interface GraphJob {
   usage: { request_count: number; reported_input_tokens: number; reported_output_tokens: number; unknown_request_count: number; failed_request_count: number }
   events: Array<{ code: string; level: string; created_at: string }>
 }
+export interface GraphProgress { completed: number; total: number; cached?: number; failed?: number; pending?: number }
+export interface GraphRequestError {
+  code: string; summary: string; fatal: boolean; retryable: boolean
+  exception_type?: string | null; http_status?: number | null; provider_code?: string | null; request_id?: string | null
+}
+export interface GraphBuildFailure {
+  unit_id: string; phase: GraphJob['phase']; attempts: number; round: number; updated_at: string
+  location: { chunk_id?: string; section_id?: string; section_title?: string | null; start_char?: number; end_char?: number } | null
+  error: GraphRequestError
+}
+export interface GraphFailurePage { items: GraphBuildFailure[]; total: number; offset: number; limit: number }
 export interface GraphStatus {
   available: boolean; active_version: string | null; error_code: string | null
   configured: boolean; model_name: string | null; source_characters: number; estimated_extraction_units: number

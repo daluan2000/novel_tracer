@@ -50,6 +50,11 @@ def test_graph_requests_use_matching_format_contract_and_actionable_retry(tmp_pa
         assert any(e["code"] == "structured_output_retry" for e in status["job"]["events"])
         assert "literal_error" in caplog.text and "entities.0.type" in caplog.text
         assert "private-source-text" not in caplog.text and "bad-value" not in caplog.text
+        with client.app.state.knowledge_graph.storage.connect() as db:
+            attempt = db.execute("SELECT * FROM graph_attempts WHERE error_code='graph_structured_output_failed' LIMIT 1").fetchone()
+            assert attempt["status"] == "failed"
+            assert "started_at" in json.loads(attempt["details_json"])
+            assert "private-source-text" not in attempt["details_json"]
 
 
 @pytest.mark.parametrize("failure", ["timeout", "response_length", "sdk_length"])
@@ -84,7 +89,7 @@ def test_long_window_is_split_without_repeating_unbounded_request(tmp_path, monk
         assert len(calls) == 3 and len(calls[0]) > 1000
         assert len(calls[1]) <= 1000 and len(calls[2]) <= 1000
         assert calls[1] + calls[2] == calls[0]
-        assert status["job"]["extraction"] == {"completed": 2, "total": 2}
+        assert status["job"]["extraction"] == {"completed": 2, "total": 2, "failed": 0, "pending": 0}
         codes = {e["code"] for e in status["job"]["events"]}
         assert ("graph_extraction_timeout_split" if failure == "timeout" else "graph_extraction_output_split") in codes
         assert "structured_output_retry" not in codes
@@ -132,9 +137,9 @@ def test_retries_are_bounded_and_stop_interrupts_backoff(tmp_path, monkeypatch):
         base = f"/api/novels/{novel}/graph"
         client.post(base + "/builds", json={"mode": "start"})
         failed = wait_job(client, novel, "failed")
-        assert len(calls) == 2
-        assert failed["job"]["error_code"] == "graph_model_timeout"
-        assert failed["job"]["usage"]["unknown_request_count"] == 2
+        assert len(calls) == 8
+        assert failed["job"]["error_code"] == "graph_units_pending"
+        assert failed["job"]["usage"]["unknown_request_count"] == 8
         entered, release = threading.Event(), threading.Event()
         def waiting(job, seconds):
             entered.set()
@@ -146,7 +151,7 @@ def test_retries_are_bounded_and_stop_interrupts_backoff(tmp_path, monkeypatch):
         client.post(base + f"/builds/{failed['job']['job_id']}/stop")
         release.set()
         wait_job(client, novel, "stopped")
-        assert len(calls) == 3
+        assert len(calls) == 9
 
 
 def test_legacy_timeout_resume_preserves_completed_unit_and_splits_failed_unit(tmp_path, monkeypatch):
@@ -243,7 +248,7 @@ def test_976_character_window_recovers_and_replays_smaller_split_after_restart(t
         client.post(base + f"/builds/{job['job_id']}/stop")
         release.set()
         stopped = wait_job(client, novel, "stopped")
-        assert stopped["job"]["extraction"] == {"completed": 2, "total": 2}
+        assert stopped["job"]["extraction"] == {"completed": 2, "total": 2, "failed": 0, "pending": 0}
         with client.app.state.knowledge_graph.storage.connect() as db:
             parent = db.execute("SELECT result_json FROM graph_units WHERE version=? AND unit_id='extract:0:0'", (job["graph_version"],)).fetchone()
             assert json.loads(parent[0])["split_min_chars"] == 200
@@ -281,7 +286,7 @@ def test_minimum_dense_window_keeps_all_valid_candidates(tmp_path, monkeypatch, 
         client.post(f"/api/novels/{novel}/graph/builds", json={"mode": "start"})
         status = wait_job(client, novel)
         assert status["counts"]["entity_count"] == count
-        assert status["job"]["extraction"] == {"completed": 1, "total": 1}
+        assert status["job"]["extraction"] == {"completed": 1, "total": 1, "failed": 0, "pending": 0}
         assert "graph_extraction_capacity_saved" in {e["code"] for e in status["job"]["events"]}
         result = client.app.state.knowledge_graph.storage.unit(status["active_version"], "extract:0:0")["result"]
         assert len(result["entities"]) == count
@@ -304,7 +309,7 @@ def test_successful_model_result_is_reused_after_processing_failure(tmp_path, mo
         client.post(base + "/builds", json={"mode": "start"})
         failed = wait_job(client, novel, "failed")
         assert failed["job"]["error_code"] == "graph_extraction_processing_failed"
-        assert failed["job"]["extraction"] == {"completed": 0, "total": 1, "cached": 1}
+        assert failed["job"]["extraction"] == {"completed": 0, "total": 1, "cached": 1, "failed": 0, "pending": 1}
         cached = client.app.state.knowledge_graph.storage.unit(failed["job"]["graph_version"], "extract:0:0")
         assert cached["status"] == "extracted" and cached["result"]["batch"]["entities"]
         assert len(model.calls) == 1

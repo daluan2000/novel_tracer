@@ -1,14 +1,20 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import type { GraphStatus } from '../graphTypes'
+import type { GraphProgress, GraphStatus } from '../graphTypes'
 import PanelDrawer from './PanelDrawer.vue'
-const props = withDefaults(defineProps<{ status: GraphStatus; busy: boolean; running: boolean; active?: boolean }>(), { active: true })
+import GraphBuildFailures from './GraphBuildFailures.vue'
+const props = withDefaults(defineProps<{ status: GraphStatus; busy: boolean; running: boolean; active?: boolean; novelId?: string }>(), { active: true })
 const emit = defineEmits<{ build: [mode: 'start' | 'resume' | 'rebuild']; stop: []; refresh: [] }>()
 const tab = ref('usage'), optionsOpen = ref(false)
 const typeLabels: Record<string, string> = { person: '人物', place: '地点', organization: '组织', item: '物品', skill: '功法', concept: '专有概念' }
 const phases = { extracting: '收集原文提及与事实候选', resolving: '核对人物与事物的身份', cataloging: '建立全书身份目录', linking: '绑定具体提及', auditing: '复核身份与规范名称', materializing: '保存图谱', publishing: '发布版本' }
 const states = { queued: '等待构建', building: '构建中', stopping: '等待当前请求结束', completed: '已完成', failed: '构建失败', stopped: '已停止' }
 const buildErrors: Record<string, string> = {
+  graph_units_pending: '当前阶段其余批次已保存，仍有失败批次待处理。请查看“异常诊断”，处理原因后继续构建。',
+  graph_model_server_error: '模型服务持续异常，已保留进度，请稍后继续构建。',
+  graph_model_quota_exceeded: '模型额度不足，请检查账户余额或配额后继续。',
+  graph_model_invalid_request: '模型或接口参数不被服务支持，请检查配置后继续。',
+  graph_model_content_rejected: '供应商拒绝处理当前片段，请在异常诊断中查看错误码。',
   graph_structured_output_failed: '模型连续返回不符合结构要求的结果，格式重试次数已用尽。已保存完成的批次，点击“继续构建”可重试当前片段。',
   graph_model_timeout: '当前片段的模型请求超时。已完成批次已保存，点击“继续构建”可复用结果，并自动缩小较大的失败片段。',
   graph_model_output_limit: '当前片段的模型输出未完整返回。已保存完成的批次；继续构建会使用片段编号精简抽取，并自动缩小较大的片段。',
@@ -21,6 +27,12 @@ const buildErrors: Record<string, string> = {
   graph_checkpoint_invalid: '已缓存的片段与当前原文或数据格式不匹配，请检查图谱数据。',
 }
 const eventLabels: Record<string, string> = {
+  graph_stop_requested: '已请求停止构建，正在保留当前结果',
+  graph_unit_deferred: '片段请求失败，已记录诊断，保留成功批次',
+  graph_supplement_started: '当前批次组的其余工作已保存，开始有限补跑',
+  graph_units_pending: '仍有失败批次待处理，当前阶段尚未完成',
+  graph_model_transient_retry: '模型连接或服务暂时异常，正在有限重试',
+  graph_extraction_input_split: '输入超过模型容量，已拆为较小片段',
   entity_same_name_reused: '同名唯一候选缺少异人依据，已复用现有实体',
   graph_structured_output_failed: '模型结构化结果重试耗尽，构建已停止',
   structured_output_failed: '模型结果仍未通过结构校验',
@@ -63,7 +75,7 @@ const progressStages = computed(() => {
   return [
     { label: '原文抽取', progress: job.extraction }, { label: '身份消歧', progress: job.resolution },
     { label: '身份目录', progress: job.catalog }, { label: '提及绑定', progress: job.binding }, { label: '身份复核', progress: job.audit },
-  ].filter((item): item is { label: string; progress: { completed: number; total: number } } => !!item.progress && item.progress.total > 0)
+  ].filter((item): item is { label: string; progress: GraphProgress } => !!item.progress && item.progress.total > 0)
 })
 const stageOrder = ['extracting', 'cataloging', 'linking', 'auditing', 'resolving', 'materializing', 'publishing'] as const
 </script>
@@ -81,11 +93,14 @@ const stageOrder = ['extracting', 'cataloging', 'linking', 'auditing', 'resolvin
 <button class="text-button" @click="optionsOpen = true">构建说明与参数</button></div></div>
     <p class="cost-note">构建或重建会将全书正文分批发送给聊天模型，并产生模型用量。重建期间原图谱仍可使用。</p>
     <p v-if="status.job?.error_code" class="notice warning" role="alert">{{ buildErrors[status.job.error_code] || '构建未能完成，已保存进度。请检查模型配置后继续构建。' }}</p>
+    <p v-if="status.job?.can_resume" class="muted-caption">继续构建会复用成功批次，只请求未完成的内容。</p>
+    <p v-if="running && status.job?.failed_unit_count" class="notice" role="status">{{ status.job.recovery_state === 'supplementing' ? '正在集中补跑失败批次' : '正在处理当前阶段的其他批次' }} · {{ status.job.failed_unit_count }} 批待处理</p>
     <ol v-if="status.job" class="build-stage-track"><li v-for="phase in stageOrder" :key="phase" :class="{ active: status.job.phase === phase, done: status.job.status === 'completed' || stageOrder.indexOf(phase) < stageOrder.indexOf(status.job.phase) }"><i />{{ phases[phase] }}</li></ol>
     <nav class="segmented-tabs" aria-label="构建详情"><button v-for="item in [{id:'usage',label:'进度与用量'},{id:'quality',label:'质量校验'},{id:'diagnostics',label:'异常诊断'}]" :key="item.id" :aria-current="tab === item.id ? 'page' : undefined" @click="tab = item.id">{{ item.label }}</button></nav>
     <div class="build-detail-scroll"><div v-show="tab === 'usage'" class="build-usage"><template v-if="status.job">      <div class="graph-progress" aria-live="polite">
         <dl class="build-metric-grid"><div><dt>模型请求</dt><dd>{{ status.job.usage.request_count.toLocaleString() }}<small> 次</small></dd></div><div><dt>累计耗时</dt><dd>{{ status.job.elapsed_seconds.toFixed(1) }}<small> 秒</small></dd></div><div><dt>已报告输入</dt><dd>{{ status.job.usage.reported_input_tokens.toLocaleString() }}<small> Token</small></dd></div><div><dt>已报告输出</dt><dd>{{ status.job.usage.reported_output_tokens.toLocaleString() }}<small> Token</small></dd></div></dl>
-        <div class="build-progress-grid"><div v-for="stage in progressStages" :key="stage.label" class="build-progress-card"><div><strong>{{ stage.label }}</strong><span>{{ stage.progress.completed }} / {{ stage.progress.total }}</span></div><div class="build-progress-track" role="progressbar" :aria-label="stage.label" :aria-valuenow="stage.progress.completed" :aria-valuemax="stage.progress.total" aria-valuemin="0"><span :style="{width: `${Math.min(100, stage.progress.completed / stage.progress.total * 100)}%`}" /></div></div></div>
+        <p class="muted-caption">请求失败 {{ status.job.usage.failed_request_count }} 次 · 任务中断 {{ status.job.interruption_count ?? 0 }} 次 · 当前待补跑 {{ status.job.failed_unit_count ?? 0 }} 批</p>
+        <div class="build-progress-grid"><div v-for="stage in progressStages" :key="stage.label" class="build-progress-card"><div><strong>{{ stage.label }}</strong><span>{{ stage.progress.completed }} / {{ stage.progress.total }}</span><small v-if="stage.progress.failed || stage.progress.pending">待处理 {{ stage.progress.pending ?? 0 }} · 待补跑 {{ stage.progress.failed ?? 0 }}</small></div><div class="build-progress-track" role="progressbar" :aria-label="stage.label" :aria-valuenow="stage.progress.completed" :aria-valuemax="stage.progress.total" aria-valuemin="0"><span :style="{width: `${Math.min(100, stage.progress.completed / stage.progress.total * 100)}%`}" /></div></div></div>
         <p class="muted-caption">批次可能按文本密度细分；只有发布完成才表示全流程完成。</p>
         <p v-if="status.job.extraction.cached" class="notice">另有 {{ status.job.extraction.cached }} 批成功返回的候选已缓存，继续处理可复用。</p>
         <p v-if="status.job.usage.unknown_request_count" class="notice">{{ status.job.usage.unknown_request_count }} 次请求用量未知。超时或供应商未返回用量的请求无法统计 token，可能已产生消耗；继续构建会复用已完成批次。</p>
@@ -99,10 +114,10 @@ const stageOrder = ['extracting', 'cataloging', 'linking', 'auditing', 'resolvin
         <p>拒绝身份线索 {{ quality.identity_rejected_count }} 条 · 身份不确定 {{ quality.ambiguous_count }} 次 · 批量消歧请求 {{ quality.batch_request_count }} 次</p>
         <p v-if="quality.mention_count !== undefined">本次构建：已绑定 {{ quality.resolved_mentions }}/{{ quality.mention_count }} 处提及 · 待确认 {{ quality.pending_mentions }} 处 · 待确认事实 {{ quality.pending_facts }} 条。待确认记录不单独生成图节点。</p>
       </section>
-<p v-if="!quality" class="compact-empty">完成抽取后，这里会显示实体筛选和身份校验结果。</p></div><div v-show="tab === 'diagnostics'">      <section v-if="status.job?.events.length" class="build-diagnostics"><h3>构建诊断（最近 {{ status.job.events.length }} 条）</h3><small>过滤项是校验后未采纳的候选；本次停止原因见上方提示。</small><ul><li v-for="(event, i) in status.job.events" :key="i">{{ eventLabel(event.code) }}</li></ul></section>
+<p v-if="!quality" class="compact-empty">完成抽取后，这里会显示实体筛选和身份校验结果。</p></div><div v-show="tab === 'diagnostics'"><GraphBuildFailures :novel-id="novelId || status.job?.novel_id || ''" :job="status.job" :active="active && tab === 'diagnostics'" />      <section v-if="status.job?.events.length" class="build-diagnostics"><h3>构建诊断（最近 {{ status.job.events.length }} 条）</h3><small>过滤项是校验后未采纳的候选；本次停止原因见上方提示。</small><ul><li v-for="(event, i) in status.job.events" :key="i">{{ eventLabel(event.code) }}</li></ul></section>
 <p v-if="!status.job?.events.length" class="compact-empty">暂无构建诊断记录。</p></div></div>
     <PanelDrawer :open="active && optionsOpen" title="构建说明与参数" @close="optionsOpen = false">      <p>{{ status.model_name || '聊天模型未配置' }} · {{ status.source_characters.toLocaleString() }} 字 · 预计 {{ status.estimated_extraction_units }} 个抽取批次</p>
-      <div class="graph-build-options">
+      <div class="graph-build-options"><p class="graph-notice">连接失败或服务端错误最多额外重试 2 次；每个叶子批次每轮最多 8 次请求。当前阶段结束后，可重试的失败批次最多自动补跑 1 轮；未补齐时不会发布。</p>
       <p v-if="status.max_output_tokens" class="graph-notice">单次输出最多 {{ status.max_output_tokens }} token · 请求超时上限 {{ status.request_timeout_seconds }} 秒。较大片段超时或输出达到上限时自动拆分；其他超时最多额外重试 {{ status.timeout_retries }} 次。</p>
       <p v-if="status.extraction_concurrency" class="graph-notice">抽取最多 {{ status.extraction_concurrency }} 路并发 · 消歧最多 {{ status.resolution_concurrency }} 路并发；限流后最多额外重试 {{ status.rate_limit_retries }} 次。</p>
       <p class="graph-notice">点击构建或重建会将全书正文分批发送给已配置的聊天模型，并产生模型用量。重建期间原图谱仍可使用。</p>

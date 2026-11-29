@@ -55,6 +55,7 @@ class ScriptModel:
     def __init__(self):
         self.calls = []
         self.fail_at = None
+        self.fail_from = None
         self.entered = threading.Event()
         self.release = None
 
@@ -66,7 +67,7 @@ class ScriptModel:
             if self.release:
                 self.entered.set()
                 assert self.release.wait(5)
-            if self.fail_at == len(self.calls):
+            if self.fail_at == len(self.calls) or (self.fail_from is not None and len(self.calls) >= self.fail_from):
                 raise TimeoutError("provider-secret-must-not-leak")
             if schema in (ResolutionDecision, BatchResolutionDecision):
                 return scripted_merge(payload)
@@ -167,7 +168,7 @@ def test_failed_build_resume_checkpoint_and_restart(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     monkeypatch.setenv("NOVEL_AGENT_GRAPH_REQUEST_RETRIES", "0")
     model = ScriptModel()
-    model.fail_at = 2
+    model.fail_from = 2
     root = tmp_path / "data"
     with TestClient(create_app(data_root=root, graph_model_factory=lambda: model)) as client:
         novel = upload(client)
@@ -178,14 +179,14 @@ def test_failed_build_resume_checkpoint_and_restart(tmp_path, monkeypatch):
         assert "provider-secret" not in json.dumps(status)
         job = status["job"]["job_id"]
         assert client.post(base + "/builds", json={"mode": "start"}).json()["code"] == "graph_resume_required"
-    model.fail_at = None
+    model.fail_from = None
     with TestClient(create_app(data_root=root, graph_model_factory=lambda: model)) as client:
         assert client.post(base + "/builds", json={"mode": "resume", "job_id": job}).status_code == 202
         status = wait_job(client, novel)
         extraction_calls = [p for schema, p in model.calls if schema == "ExtractionBatch"]
         first_text = extraction_calls[0]["spans"][0]["text"]
         assert sum(p["spans"][0]["text"] == first_text for p in extraction_calls) == 1
-        assert status["job"]["usage"]["failed_request_count"] == 1
+        assert status["job"]["usage"]["failed_request_count"] == 2
     calls = len(model.calls)
     with TestClient(create_app(data_root=root, graph_model_factory=lambda: model)) as client:
         assert client.get(base + "/status").json()["available"]
@@ -549,7 +550,7 @@ def test_fingerprint_changes_block_resume_but_keep_published_graph(tmp_path, mon
         base = f"/api/novels/{novel}/graph"
         client.post(base + "/builds", json={"mode": "start"})
         version = wait_job(client, novel)["active_version"]
-        model.fail_at = len(model.calls) + 1
+        model.fail_from = len(model.calls) + 1
         client.post(base + "/builds", json={"mode": "rebuild"})
         job = wait_job(client, novel, "failed")["job"]
         monkeypatch.setenv(setting, value)

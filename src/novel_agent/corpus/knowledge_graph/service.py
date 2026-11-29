@@ -21,10 +21,10 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from novel_agent.runtime.config import (ModelConfig, structured_output_retries, graph_request_timeout_seconds,
     graph_request_retries, graph_max_output_tokens, graph_extraction_concurrency,
     graph_resolution_concurrency, graph_rate_limit_retries, graph_min_entity_mentions)
-from novel_agent.runtime.structured_output import invoke_structured
+from novel_agent.runtime.structured_output import invoke_structured, StructuredOutputError
 from .extraction import (EXTRACTION_PROMPT, COMPACT_EXTRACTION_PROMPT, validate_batch,
     validate_compact_batch, core_candidate_counts, compact_window, windows, split_window)
-from .concurrency import BuildStopped, parallel_map
+from .concurrency import BuildStopped
 from .models import (CatalogDecision, MentionBindingBatch, ExtractionBatch, CompactExtractionBatch,
                      GraphError, GraphOutputLimitError)
 from .ontology import PARSER_VERSION, RULE_VERSION, digest, ontology_payload
@@ -33,6 +33,7 @@ from .query import GraphReadSession
 from .revisions import GraphRevisions
 from .catalog import BINDING_PROMPT, CATALOG_PROMPT, build_catalog
 from .storage import GraphStorage, encode, now
+from .recovery import PhaseRecovery, RequestFailure, PendingUnits, SUMMARIES, classify
 
 LOGGER = logging.getLogger(__name__)
 ACTIVE = {"queued", "building", "stopping"}
@@ -231,6 +232,10 @@ class KnowledgeGraphService:
             version_row = db.execute("SELECT fingerprint,counts_json FROM graph_versions WHERE version=?", (version,)).fetchone()
             totals = json.loads(version_row["counts_json"])
             events = [dict(e) for e in db.execute("SELECT code,level,created_at FROM graph_events WHERE job_id=? ORDER BY event_id DESC LIMIT 50", (job["job_id"],))]
+            failed_units = db.execute("SELECT COUNT(*) FROM graph_unit_recovery WHERE version=? AND failed=1", (version,)).fetchone()[0]
+            failed_by_phase = {row[0]: row[1] for row in db.execute("SELECT phase,COUNT(*) FROM graph_unit_recovery WHERE version=? AND failed=1 GROUP BY phase", (version,))}
+            latest_failure = db.execute("SELECT error_json FROM graph_unit_recovery WHERE version=? AND failed=1 ORDER BY updated_at DESC LIMIT 1", (version,)).fetchone()
+            interruptions = db.execute("SELECT COUNT(*) FROM graph_events WHERE job_id=? AND (code IN ('service_interrupted','graph_stop_requested') OR (level='error' AND code!='graph_unit_deferred' AND code NOT LIKE 'graph_processing_failure:%'))", (job["job_id"],)).fetchone()[0]
             quality = totals.get("quality_stats")
             if quality is not None:
                 quality.setdefault("ambiguous_count", db.execute("SELECT COUNT(*) FROM graph_events WHERE job_id=? AND code='entity_identity_ambiguous'", (job["job_id"],)).fetchone()[0])
@@ -243,6 +248,9 @@ class KnowledgeGraphService:
                       "total": sum(n for (k, state), n in counts.items() if k == kind and state != "split")}
             if counts.get((kind, "extracted"), 0):
                 result["cached"] = counts[(kind, "extracted")]
+            kinds = {"extract": "extracting", "cataloging": "cataloging", "linking": "linking", "auditing": "auditing"}
+            result["failed"] = failed_by_phase.get(kinds.get(kind, kind), 0)
+            result["pending"] = max(0, result["total"] - result["completed"] - result["failed"])
             return result
         elapsed = job["elapsed_seconds"]
         clock = self.running_since
@@ -261,6 +269,10 @@ class KnowledgeGraphService:
                 "elapsed_seconds": elapsed, "error_code": job["error_code"], "events": events,
                 "phase_elapsed_seconds": phase_seconds, "phase_model_seconds": model_seconds,
                 "quality_stats": quality,
+                "novel_id": job["novel_id"], "failed_unit_count": failed_units,
+                "recovery_state": job.get("recovery_state", "processing"),
+                "latest_error": json.loads(latest_failure[0]) if latest_failure else None,
+                "interruption_count": interruptions,
                 "can_resume": bool(job["status"] in {"failed", "stopped"} and config and item
                                    and version_row["fingerprint"] == self._fingerprint(item, config))}
 
@@ -292,7 +304,7 @@ class KnowledgeGraphService:
                         if failed:
                             db.execute("UPDATE graph_units SET result_json=? WHERE version=? AND unit_id=? AND kind='extract' AND status='pending'",
                                 (encode({"last_error_code": current["error_code"]}), current["version"], failed[0]))
-                    db.execute("UPDATE graph_jobs SET status='queued',stop_requested=0,error_code=NULL,updated_at=? WHERE job_id=?", (now(), current["job_id"]))
+                    db.execute("UPDATE graph_jobs SET status='queued',stop_requested=0,error_code=NULL,recovery_cycle=recovery_cycle+1,recovery_state='processing',updated_at=? WHERE job_id=?", (now(), current["job_id"]))
                 else:
                     active = self.storage.active(novel_id)
                     if mode == "start" and active:
@@ -319,8 +331,9 @@ class KnowledgeGraphService:
             job = self.storage.job(novel_id, job_id)
             if not job:
                 raise GraphError("graph_object_not_found", "构建任务不存在。", 404)
-            if job["status"] in ACTIVE:
+            if job["status"] in ACTIVE and not job["stop_requested"]:
                 self.storage.update_job(job_id, stop_requested=1, status="stopped" if job["status"] == "queued" else "stopping")
+                self.storage.event(job_id, "graph_stop_requested")
             return self.job_payload(self.storage.job(novel_id, job_id))
 
     def reader(self, novel_id, version=None, current_only=True):
@@ -358,6 +371,26 @@ class KnowledgeGraphService:
         with self.lock:
             self.reader(novel_id, version)
             return self.revisions.corrections(novel_id, version)
+
+    def failures(self, novel_id, job_id, offset=0, limit=20):
+        self._available()
+        self.novels.get(novel_id)
+        job = self.storage.job(novel_id, job_id)
+        if job is None:
+            raise GraphError("graph_object_not_found", "构建任务不存在。", 404)
+        result = self.storage.failures(job["version"], offset, limit)
+        corpus = self.novels.get(novel_id).corpus
+        sections = {section.section_id: section.title for section in corpus.document.sections}
+        for item in result["items"]:
+            if item["location"] is None and item["unit_id"].startswith("extract:"):
+                root_id = ":".join(item["unit_id"].split(":")[:3])
+                root = next((w for w in windows(corpus) if w.unit_id == root_id), None)
+                if root:
+                    item["location"] = {"chunk_id": root.chunk_id, "section_id": corpus.get_chunk(root.chunk_id).section_id,
+                                        "start_char": root.start, "end_char": root.end}
+            if item["location"]:
+                item["location"]["section_title"] = sections.get(item["location"].get("section_id"))
+        return result
 
     def skip_correction(self, novel_id, version, correction_id):
         self._available()
@@ -402,17 +435,37 @@ class KnowledgeGraphService:
             job["phase"] = phase
             self.phase_since = (job["job_id"], phase, time.monotonic())
 
-    def _invoke(self, job, model, unit_id, schema, prompt, payload, *, timeout_retries=None):
+    def _invoke(self, job, model, unit_id, schema, prompt, payload, *, timeout_retries=None, location=None):
         self._check_stop(job)
         service = self
         retries = graph_request_retries() if timeout_retries is None else timeout_retries
+        recovery = self.recovery
+        last_attempt = None
+        if location is None:
+            def find_location(value):
+                if isinstance(value, dict):
+                    if "section_id" in value:
+                        return {key: value[key] for key in ("section_id", "start_char", "end_char") if key in value}
+                    values = value.values()
+                elif isinstance(value, list):
+                    values = value
+                else:
+                    return None
+                return next((found for child in values if (found := find_location(child))), None)
+            location = find_location(payload)
         class TrackedRunnable:
             def invoke(self, messages):
-                timeout_attempts, rate_attempts = 0, 0
+                nonlocal last_attempt
+                timeout_attempts, rate_attempts, transient_attempts = 0, 0, 0
                 while True:
                     service._check_stop(job)
                     service._wait_for_cooldown(job)
+                    blocked = service.storage.prepare_request(job, unit_id, location)
+                    if blocked:
+                        recorded = blocked.pop("recorded", False)
+                        raise RequestFailure(blocked, unit_id, recorded=recorded)
                     attempt = uuid.uuid4().hex
+                    last_attempt = attempt
                     service.storage.start_attempt(attempt, job["version"], unit_id)
                     started = time.monotonic()
                     try:
@@ -420,21 +473,27 @@ class KnowledgeGraphService:
                     except Exception as exc:
                         timed_out = is_model_timeout(exc)
                         delay = rate_limit_delay(exc, rate_attempts)
+                        details = classify(exc)
                         service.storage.finish_attempt(attempt, (time.monotonic() - started) * 1000,
-                            error_code="graph_model_rate_limited" if delay is not None else "graph_model_timeout" if timed_out else "graph_model_output_limit" if is_output_limit(exc) else "model_request_failed")
+                            error_code=details["code"], details=details)
                         service._check_stop(job)
-                        if delay is not None:
+                        if delay is not None and details["code"] == "graph_model_rate_limited":
                             with service.cooldown_lock:
                                 service.cooldown_until = max(service.cooldown_until, time.monotonic() + delay)
                             if rate_attempts >= graph_rate_limit_retries():
-                                raise GraphError("graph_model_rate_limited", "模型请求持续受到限流，已保存进度。") from exc
+                                raise RequestFailure(details, unit_id) from exc
                             rate_attempts += 1
                             service.storage.event(job["job_id"], "graph_model_rate_limit_retry", "warning")
                             continue
                         if is_output_limit(exc):
                             raise GraphOutputLimitError() from exc
+                        if details["code"] in {"graph_model_connection_failed", "graph_model_server_error"} and transient_attempts < 2:
+                            service.storage.event(job["job_id"], "graph_model_transient_retry", "warning", {"unit_id": unit_id, **details})
+                            service._wait_for_retry(job, 2 ** transient_attempts + random.uniform(0, 1))
+                            transient_attempts += 1
+                            continue
                         if not timed_out or timeout_attempts >= retries:
-                            raise
+                            raise RequestFailure(details, unit_id) from exc
                         service.storage.event(job["job_id"], "graph_model_timeout_retry", "warning")
                         service._wait_for_retry(job, min(2 ** timeout_attempts, 4))
                         timeout_attempts += 1
@@ -449,16 +508,28 @@ class KnowledgeGraphService:
                     return response
         runnable = model.with_structured_output(schema, method="function_calling", include_raw=True)
         def diagnostic(data):
-            self.storage.event(job["job_id"], data["diagnostic_code"], "warning")
+            details = {"unit_id": unit_id, "schema": schema.__name__, "failure_reason": data["failure_reason"],
+                       "structured_attempt": data["attempt"]}
+            self.storage.event(job["job_id"], data["diagnostic_code"], "warning", details)
+            if last_attempt and data["diagnostic_code"] in {"structured_output_retry", "structured_output_failed"}:
+                code = "graph_structured_output_failed"
+                self.storage.annotate_attempt_failure(last_attempt, {**details, "code": code, "summary": SUMMARIES[code]})
             LOGGER.warning("Graph structured output job=%s unit=%s schema=%s attempt=%s reason=%s fields=%s",
                 job["job_id"], unit_id, schema.__name__, data["attempt"], data["failure_reason"],
                 data.get("validation_issues", []))
         # Format-only guidance does not invalidate completed semantic checkpoints.
         contract = output_contract(schema)
         request_prompt = prompt + "\n\n" + contract if contract else prompt
-        return invoke_structured(TrackedRunnable(), [SystemMessage(content=request_prompt), HumanMessage(content=encode(payload))], schema,
-            source_node="graph_" + job["phase"], retries=structured_output_retries(),
-            on_diagnostic=diagnostic, sleeper=lambda seconds: self._wait_for_retry(job, seconds)).value
+        try:
+            value = invoke_structured(TrackedRunnable(), [SystemMessage(content=request_prompt), HumanMessage(content=encode(payload))], schema,
+                source_node="graph_" + job["phase"], retries=structured_output_retries(),
+                on_diagnostic=diagnostic, sleeper=lambda seconds: self._wait_for_retry(job, seconds)).value
+        except (RequestFailure, StructuredOutputError, GraphOutputLimitError) as exc:
+            if isinstance(exc, RequestFailure) and exc.recorded:
+                raise
+            raise recovery.failure(unit_id, classify(exc)) from exc
+        recovery.success(unit_id)
+        return value
 
     def _run(self, job):
         self.abort.clear()
@@ -474,6 +545,7 @@ class KnowledgeGraphService:
         item = self.novels.get(job["novel_id"])
         corpus = item.corpus
         config = self._config()
+        self.recovery = PhaseRecovery(self, job)
         with self.storage.connect() as db:
             expected = db.execute("SELECT fingerprint FROM graph_versions WHERE version=?", (job["version"],)).fetchone()[0]
         if expected != self._fingerprint(item, config):
@@ -495,14 +567,24 @@ class KnowledgeGraphService:
             compact.set()
         if had_output_limit and not compact_event:
             self.storage.event(job["job_id"], "graph_extraction_compact_fallback", "warning")
+        def extract_children(children, sequence):
+            failure = None
+            for child in children:
+                try:
+                    extract(child, sequence)
+                except RequestFailure as exc:
+                    if exc.details["fatal"]:
+                        raise
+                    failure = exc
+            if failure:
+                raise failure
         def split_extract(w, sequence, reason, min_chars=500, candidate_counts=None):
             children = split_window(corpus, w, min_chars=min_chars)
             self.storage.split_unit(job["version"], w.unit_id,
                 [(child.unit_id, digest(child.payload(corpus))) for child in children], sequence,
                 min_chars=min_chars, candidate_counts=candidate_counts)
             self.storage.event(job["job_id"], reason, "warning")
-            for child in children:
-                extract(child, sequence)
+            extract_children(children, sequence)
 
         def extract(w, sequence):
             self._check_stop(job)
@@ -511,8 +593,7 @@ class KnowledgeGraphService:
                 local.batches.append(saved["result"])
                 return
             if saved and saved["status"] == "split":
-                for child in split_window(corpus, w, min_chars=saved["result"].get("split_min_chars", 500)):
-                    extract(child, sequence)
+                extract_children(split_window(corpus, w, min_chars=saved["result"].get("split_min_chars", 500)), sequence)
                 return
             if not saved:
                 self.storage.save_unit(job["version"], w.unit_id, "extract", sequence, digest(w.payload(corpus)), {}, "pending")
@@ -541,7 +622,9 @@ class KnowledgeGraphService:
                 else:
                     batch = self._invoke(job, get_model(), w.unit_id, schema,
                         COMPACT_EXTRACTION_PROMPT if use_compact else EXTRACTION_PROMPT, payload,
-                        timeout_retries=0 if can_split else None)
+                        timeout_retries=0 if can_split else None,
+                        location={"chunk_id": w.chunk_id, "start_char": w.start, "end_char": w.end,
+                                  "section_id": corpus.get_chunk(w.chunk_id).section_id})
                     # Keep the successfully parsed response before any local validation,
                     # density decision or materialization can fail. This is schema-checked
                     # candidate data, never a supplier's raw response or credentials.
@@ -549,7 +632,11 @@ class KnowledgeGraphService:
                         {"format": "compact-v1" if use_compact else "full-v1", "core_chars": w.end - w.start,
                          "batch": batch.model_dump()}, "extracted")
             except Exception as exc:
-                if not is_model_timeout(exc) and not is_output_limit(exc):
+                if isinstance(exc, RequestFailure) and (exc.details["fatal"] or exc.code not in {
+                        "graph_model_timeout", "graph_model_output_limit", "graph_model_input_limit"}):
+                    raise
+                input_limit = isinstance(exc, RequestFailure) and exc.code == "graph_model_input_limit"
+                if not is_model_timeout(exc) and not is_output_limit(exc) and not input_limit:
                     raise
                 self._check_stop(job)
                 if is_output_limit(exc):
@@ -559,11 +646,12 @@ class KnowledgeGraphService:
                         if w.end - w.start >= 1000:
                             split_extract(w, sequence, "graph_extraction_output_split", 200)
                         else:
+                            self.storage.clear_failure(job["version"], w.unit_id)
                             extract(w, sequence)
                         return
                 if not can_split:
                     raise
-                split_extract(w, sequence, "graph_extraction_output_split" if is_output_limit(exc) else "graph_extraction_timeout_split", minimum)
+                split_extract(w, sequence, "graph_extraction_output_split" if is_output_limit(exc) else "graph_extraction_input_split" if input_limit else "graph_extraction_timeout_split", minimum)
                 return
             try:
                 result = validate_compact_batch(corpus, input_window, batch) if use_compact else validate_batch(corpus, w, batch)
@@ -605,7 +693,7 @@ class KnowledgeGraphService:
             return local.batches
 
         self._set_phase(job, "extracting")
-        root_results = parallel_map(extract_root, enumerate(windows(corpus)), graph_extraction_concurrency(),
+        root_results = self.recovery.map(extract_root, enumerate(windows(corpus)), graph_extraction_concurrency(),
                                     check=lambda: self._check_stop(job), on_error=self.abort.set)
         batches = [batch for results in root_results for batch in results]
         self._check_stop(job)
@@ -627,12 +715,28 @@ class KnowledgeGraphService:
                 return saved["result"]
             kind = {"catalog": "cataloging", "link": "linking", "audit": "auditing"}[unit_id.split(":", 1)[0]]
             self.storage.save_unit(job["version"], unit_id, kind, 0, input_hash, {}, "pending")
-        result = build_catalog(batches, job["version"],
-            lambda uid, schema, prompt, payload: self._invoke(job, get_model(), uid, schema, prompt, payload,
-                timeout_retries=0 if schema is MentionBindingBatch and len(payload["mentions"]) > 1 else None),
-            checkpoint, lambda code: self.storage.event(job["job_id"], code, "warning"),
-            concurrency=graph_resolution_concurrency(), check=lambda: self._check_stop(job), on_error=self.abort.set,
-            minimum=graph_min_entity_mentions(), on_phase=lambda phase: self._set_phase(job, phase))
+        for identity_pass in range(2):
+            try:
+                result = build_catalog(batches, job["version"],
+                    lambda uid, schema, prompt, payload: self._invoke(job, get_model(), uid, schema, prompt, payload,
+                        timeout_retries=0 if schema is MentionBindingBatch and len(payload["mentions"]) > 1 else None),
+                    checkpoint, lambda code: self.storage.event(job["job_id"], code, "warning"),
+                    concurrency=graph_resolution_concurrency(), check=lambda: self._check_stop(job), on_error=self.abort.set,
+                    minimum=graph_min_entity_mentions(), on_phase=lambda phase: self._set_phase(job, phase),
+                    map_units=self.recovery.map, phase_barrier=self.recovery.barrier)
+                break
+            except PendingUnits:
+                # Audit neighborhoods can depend on earlier decisions. Finish
+                # disjoint neighborhoods first, then reconstruct from paid
+                # checkpoints to retry and unblock the dependent neighborhoods.
+                with self.storage.connect() as db:
+                    failed = db.execute("SELECT round,error_json FROM graph_unit_recovery WHERE version=? AND failed=1", (job["version"],)).fetchall()
+                if identity_pass or not self.recovery.pending or not any(row["round"] == 0 and json.loads(row["error_json"])["retryable"] for row in failed):
+                    raise
+                self.recovery.pending = False
+                self.storage.update_job(job["job_id"], recovery_state="supplementing")
+                self.storage.event(job["job_id"], "graph_supplement_started", "warning")
+        self.storage.update_job(job["job_id"], recovery_state="processing")
         self.storage.quality_stats(job["version"], result.stats)
         self.storage.save_identity(job["version"], result)
         self._check_stop(job)
@@ -682,7 +786,7 @@ class KnowledgeGraphService:
                             self.storage.update_job(job["job_id"], status="stopped",
                                 error_code="service_interrupted" if self.shutdown.is_set() else None)
                         else:
-                            self.storage.update_job(job["job_id"], status="failed", error_code=code)
+                            self.storage.update_job(job["job_id"], status="failed", error_code=code, recovery_state="blocked")
                             self.storage.event(job["job_id"], code, "error")
                         frames, seen, failure = [], set(), exc
                         while failure is not None and id(failure) not in seen:

@@ -51,6 +51,10 @@ def graph_router(service):
     def stop(novel_id: str, job_id: str):
         return call(lambda: service.stop(novel_id, job_id))
 
+    @router.get("/builds/{job_id}/failures")
+    def failures(novel_id: str, job_id: str, offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=100)):
+        return call(lambda: service.failures(novel_id, job_id, offset, limit))
+
     @router.get("/history")
     def history(novel_id: str, offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=100)):
         return call(lambda: service.history(novel_id, offset, limit))
