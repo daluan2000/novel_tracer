@@ -219,7 +219,7 @@ def test_identity_stage_and_unapproved_skips_cannot_bypass_publication(tmp_path,
 def test_schema_five_upgrade_keeps_checkpoints_and_attempts_without_inventing_snapshots(tmp_path):
     storage = GraphStorage(tmp_path); storage.root.mkdir()
     with sqlite3.connect(storage.path) as db:
-        db.executescript(SCHEMA.replace(JOURNAL_SCHEMA, '').replace('user_version=6', 'user_version=5'))
+        db.executescript(SCHEMA.replace(JOURNAL_SCHEMA, '').replace('user_version=7', 'user_version=5'))
         db.execute("INSERT INTO graph_versions(version,novel_id,state,fingerprint,source_identity,model_identity,created_at) VALUES('v','n','staging','f','{}','{}','2026-11-29')")
         db.execute("INSERT INTO graph_jobs(job_id,novel_id,version,status,created_at,updated_at) VALUES('j','n','v','failed','2026-11-29','2026-11-29')")
         db.execute("INSERT INTO graph_units VALUES('v','extract:0:0','extract',0,'h','completed','{\"cached\":true}')")
@@ -227,7 +227,7 @@ def test_schema_five_upgrade_keeps_checkpoints_and_attempts_without_inventing_sn
     storage.open()
     try:
         with storage.connect() as db:
-            assert db.execute('PRAGMA user_version').fetchone()[0] == 6
+            assert db.execute('PRAGMA user_version').fetchone()[0] == 7
             assert db.execute('SELECT COUNT(*) FROM graph_attempts').fetchone()[0] == 1
             assert db.execute('SELECT COUNT(*) FROM graph_attempt_content').fetchone()[0] == 0
         assert storage.unit('v', 'extract:0:0')['result'] == {'cached': True}

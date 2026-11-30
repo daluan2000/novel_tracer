@@ -34,8 +34,9 @@ from .query import GraphReadSession
 from .revisions import GraphRevisions
 from .catalog import BINDING_PROMPT, CATALOG_PROMPT, build_catalog
 from .storage import GraphStorage, encode, now
-from .recovery import PhaseRecovery, RequestFailure, PendingUnits, SUMMARIES, classify
+from .recovery import PhaseRecovery, RequestFailure, PendingUnits, SUMMARIES, classify, safe_message
 from .journal import RequestJournal, coverage_summary
+from .stages import PHASE_STAGE, IMPACTS, permissions, unit_phase
 
 LOGGER = logging.getLogger(__name__)
 ACTIVE = {"queued", "building", "stopping"}
@@ -379,20 +380,17 @@ class KnowledgeGraphService:
             self.reader(novel_id, version)
             return self.revisions.corrections(novel_id, version)
 
-    def failures(self, novel_id, job_id, offset=0, limit=20, include_skipped=False):
+    def failures(self, novel_id, job_id, offset=0, limit=20, include_skipped=False, phase=None):
         self._available()
         self.novels.get(novel_id)
         job = self.storage.job(novel_id, job_id)
         if job is None:
             raise GraphError("graph_object_not_found", "构建任务不存在。", 404)
-        result = self.storage.failures(job["version"], offset, limit, include_skipped)
+        result = self.storage.failures(job["version"], offset, limit, include_skipped, phase)
         corpus = self.novels.get(novel_id).corpus
         sections = {section.section_id: section.title for section in corpus.document.sections}
-        latest_job = self.storage.job(novel_id)
         for item in result["items"]:
-            editable = bool(latest_job and latest_job["job_id"] == job_id and job["status"] in {"failed", "stopped"} and job["phase"] == "extracting")
-            item["can_skip"] = item["disposition"] == "pending" and item["unit_id"].startswith("extract:") and editable
-            item["can_undo"] = item["disposition"] == "skipped" and editable
+            item.update(self._unit_permissions(novel_id, job, item["unit_id"]))
             if item["location"] is None and item["unit_id"].startswith("extract:"):
                 root_id = ":".join(item["unit_id"].split(":")[:3])
                 root = next((w for w in windows(corpus) if w.unit_id == root_id), None)
@@ -402,6 +400,58 @@ class KnowledgeGraphService:
             if item["location"]:
                 item["location"]["section_title"] = sections.get(item["location"].get("section_id"))
         return result
+
+    def events(self, novel_id, job_id, **filters):
+        self._available()
+        self.novels.get(novel_id)
+        return self.journal.events(novel_id, job_id, **filters)
+
+    def _unit_permissions(self, novel_id, job, unit_id):
+        with self.storage.connect() as db:
+            result = permissions(db, novel_id, job["job_id"], job["version"], unit_id)
+        if result["can_skip"] or result["can_undo"]:
+            try:
+                self._skip_context(novel_id, job["version"], unit_id)
+            except GraphError as exc:
+                result.update(can_skip=False, can_undo=False, skip_blocked_reason=str(exc), undo_blocked_reason=str(exc))
+        return result
+
+    def _skip_context(self, novel_id, version, unit_id):
+        if unit_id.startswith("extract:"):
+            location = self._request_window(novel_id, version, unit_id)[1]
+            return {**location, "phase": "extracting", "impact_summary": IMPACTS["extracting"]}
+        with self.storage.connect() as db:
+            version_row = db.execute("SELECT source_identity FROM graph_versions WHERE novel_id=? AND version=?", (novel_id, version)).fetchone()
+            unit = self.storage.unit(version, unit_id)
+            if not version_row or json.loads(version_row[0]) != source_identity(self.novels.get(novel_id)):
+                raise GraphError("graph_skip_conflict", "原文或位置映射已变化，无法处理此批次。")
+            if not unit or not unit["input_hash"] or not unit_phase(unit_id):
+                raise GraphError("graph_skip_conflict", "批次检查点不可用，请刷新状态。")
+            snapshot = db.execute("SELECT p.content_json FROM graph_attempts a JOIN graph_attempt_content c USING(attempt_id) "
+                                  "JOIN graph_payloads p ON p.hash=c.request_hash WHERE a.version=? AND a.unit_id=? ORDER BY a.rowid DESC LIMIT 1",
+                                  (version, unit_id)).fetchone()
+        payload = None
+        if snapshot:
+            for message in json.loads(snapshot[0]).get("messages", []):
+                if message.get("role") != "user" or not isinstance(message.get("content"), str):
+                    continue
+                try:
+                    candidate = json.loads(message["content"])
+                except ValueError:
+                    continue
+                if digest(candidate) == unit["input_hash"]:
+                    payload = candidate
+                    break
+            if payload is None:
+                raise GraphError("graph_skip_conflict", "请求内容与检查点哈希不匹配，请刷新状态。")
+        context = {"unit_id": unit_id, "input_hash": unit["input_hash"], "phase": unit_phase(unit_id),
+                   "impact_summary": IMPACTS[unit_phase(unit_id)]}
+        if isinstance(payload, dict):
+            if isinstance(payload.get("mentions"), list):
+                context["affected_mention_count"] = len(payload["mentions"])
+            if isinstance(payload.get("entities"), list):
+                context["affected_entity_count"] = len(payload["entities"])
+        return context
 
     def request_builds(self, novel_id, offset=0, limit=20):
         self._available()
@@ -444,13 +494,7 @@ class KnowledgeGraphService:
         detail = self.journal.detail(novel_id, attempt_id)
         attempt = detail["attempt"]
         job = self.storage.job(novel_id, attempt["job_id"])
-        latest = self.storage.job(novel_id)
-        unit = self.storage.unit(attempt["graph_version"], attempt["unit_id"])
-        editable = bool(latest and latest["job_id"] == job["job_id"] and job["status"] in {"failed", "stopped"} and job["phase"] == "extracting" and unit and unit["kind"] == "extract")
-        with self.storage.connect() as db:
-            failure = db.execute("SELECT 1 FROM graph_unit_recovery WHERE version=? AND unit_id=? AND failed=1", (attempt["graph_version"], attempt["unit_id"])).fetchone()
-        detail.update(can_skip=bool(editable and unit["status"] == "pending" and failure),
-                      can_undo=bool(editable and unit["status"] == "skipped"), location=None)
+        detail.update(self._unit_permissions(novel_id, job, attempt["unit_id"]), location=None)
         if attempt["unit_id"].startswith("extract:"):
             try:
                 window, location = self._request_window(novel_id, attempt["graph_version"], attempt["unit_id"])
@@ -467,6 +511,7 @@ class KnowledgeGraphService:
                     detail["reconstruction_limits"] = ["原文及位置已通过检查点哈希验证；提示词为当前标准模板。", "当时实际抽取格式、生成参数、工具选择和重试纠错消息未保存。"]
             except GraphError as exc:
                 detail["can_skip"] = detail["can_undo"] = False
+                detail["skip_blocked_reason"] = detail["undo_blocked_reason"] = str(exc)
                 detail["reconstruction_limits"] = [str(exc)]
         elif detail["request"] is None:
             detail["reconstruction_limits"] = ["此历史请求未保存内容，无法可靠还原。"]
@@ -475,7 +520,9 @@ class KnowledgeGraphService:
     def skip_units(self, novel_id, job_id, body, *, preview=False, undo=False):
         self._available()
         with self.lock:
-            locations = {uid: self._request_window(novel_id, body.graph_version, uid)[1] for uid in dict.fromkeys(body.unit_ids)}
+            with self.storage.connect() as db:
+                self.journal._editable(db, novel_id, job_id, body.graph_version)
+            locations = {uid: self._skip_context(novel_id, body.graph_version, uid) for uid in dict.fromkeys(body.unit_ids)}
             result = self.journal.decisions(novel_id, job_id, body.graph_version, locations,
                                             action="undo" if undo else "skip", reason=body.reason, preview=preview)
             if preview:
@@ -532,10 +579,10 @@ class KnowledgeGraphService:
                 self.storage.add_phase_time(clock[0], clock[1], time.monotonic() - clock[2])
                 self.phase_since = None
 
-    def _set_phase(self, job, phase):
+    def _set_phase(self, job, phase, stage=None):
         with self.lock:
             self._finish_phase()
-            self.storage.update_job(job["job_id"], phase=phase)
+            self.storage.advance_stage(job["job_id"], PHASE_STAGE[phase] if stage is None else stage, phase)
             job["phase"] = phase
             self.phase_since = (job["job_id"], phase, time.monotonic())
 
@@ -830,6 +877,12 @@ class KnowledgeGraphService:
                 return saved["result"]
             kind = {"catalog": "cataloging", "link": "linking", "audit": "auditing"}[unit_id.split(":", 1)[0]]
             self.storage.save_unit(job["version"], unit_id, kind, 0, input_hash, {}, "pending")
+        binding_started = False
+        def catalog_phase(phase):
+            nonlocal binding_started
+            if phase == "linking":
+                binding_started = True
+            self._set_phase(job, phase, 4 if phase == "auditing" and binding_started else PHASE_STAGE[phase])
         for identity_pass in range(2):
             try:
                 result = build_catalog(batches, job["version"],
@@ -837,7 +890,7 @@ class KnowledgeGraphService:
                         timeout_retries=0 if schema is MentionBindingBatch and len(payload["mentions"]) > 1 else None),
                     checkpoint, lambda code: self.storage.event(job["job_id"], code, "warning"),
                     concurrency=graph_resolution_concurrency(), check=lambda: self._check_stop(job), on_error=self.abort.set,
-                    minimum=graph_min_entity_mentions(), on_phase=lambda phase: self._set_phase(job, phase),
+                    minimum=graph_min_entity_mentions(), on_phase=catalog_phase,
                     map_units=self.recovery.map, phase_barrier=self.recovery.barrier)
                 break
             except PendingUnits:
@@ -901,8 +954,11 @@ class KnowledgeGraphService:
                             self.storage.update_job(job["job_id"], status="stopped",
                                 error_code="service_interrupted" if self.shutdown.is_set() else None)
                         else:
+                            self.storage.event(job["job_id"], code, "error", {
+                                "phase": latest["phase"], "exception_type": type(exc).__name__,
+                                "summary": safe_message(str(exc)),
+                                "trace": [f"{Path(frame.filename).name}:{frame.lineno}:{frame.name}" for frame in traceback.extract_tb(exc.__traceback__)]})
                             self.storage.update_job(job["job_id"], status="failed", error_code=code, recovery_state="blocked")
-                            self.storage.event(job["job_id"], code, "error")
                         frames, seen, failure = [], set(), exc
                         while failure is not None and id(failure) not in seen:
                             seen.add(id(failure))

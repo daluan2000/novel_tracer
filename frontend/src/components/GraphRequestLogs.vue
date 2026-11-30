@@ -4,6 +4,7 @@ import { graphApi } from '../api'
 import type { GraphBuildLogPage, GraphRequestFilters, GraphRequestPage } from '../graphTypes'
 import GraphRequestDetail from './GraphRequestDetail.vue'
 const props = defineProps<{ novelId: string; active: boolean; unitId?: string; historyKey?: number; requestCount?: number }>()
+const emit = defineEmits<{ skip: [unit: string]; undo: [unit: string] }>()
 const filters = reactive({ job_id: '', status: '', phase: '', unit_id: '', error_code: '', started_after: '', started_before: '' })
 const query = ref<GraphRequestFilters>({}), page = ref<GraphRequestPage | null>(null), offset = ref(0)
 const builds = ref<GraphBuildLogPage['items']>([]), buildTotal = ref(0), loading = ref(false), error = ref(''), attempt = ref('')
@@ -54,7 +55,7 @@ onBeforeUnmount(() => { sequence++; buildSequence++ })
     <ol v-if="page" class="request-log-list"><li v-for="row in page.items" :key="row.attempt_id"><div><strong>{{ phases[row.phase] || row.phase }}</strong> · <code>{{ row.unit_id }}</code> · {{ states[row.status] }} <small v-if="row.status !== 'completed'">（{{ dispositions[row.disposition] || row.disposition }}）</small></div><p>{{ row.started_at ? new Date(row.started_at).toLocaleString('zh-CN') : '历史时间未知' }} · {{ row.elapsed_ms === null ? '耗时未知' : `${(row.elapsed_ms / 1000).toFixed(2)} 秒` }} · 输入 {{ row.usage?.input_tokens ?? '未知' }} / 输出 {{ row.usage?.output_tokens ?? '未知' }} Token</p><p v-if="row.error_code">{{ row.error_summary || row.error_code }} <small>{{ row.provider_code }}</small></p><button class="text-button" @click="attempt = row.attempt_id">查看请求与返回</button></li></ol>
     <p v-if="page && !page.total && !loading" class="compact-empty">没有符合条件的请求记录。</p>
     <div v-if="page?.total" class="request-pagination"><button class="button secondary" :disabled="loading || offset === 0" @click="offset -= 20">上一页</button><span>{{ offset + 1 }}—{{ Math.min(offset + 20, page.total) }} / {{ page.total }}</span><button class="button secondary" :disabled="loading || offset + 20 >= page.total" @click="offset += 20">下一页</button></div>
-    <GraphRequestDetail :novel-id="novelId" :attempt-id="attempt" :open="active && !!attempt" @close="attempt = ''" @history="history" />
+    <GraphRequestDetail :novel-id="novelId" :attempt-id="attempt" :open="active && !!attempt" allow-actions @close="attempt = ''" @history="history" @skip="unit => { attempt = ''; emit('skip', unit) }" @undo="unit => { attempt = ''; emit('undo', unit) }" />
   </section>
 </template>
 <style scoped>

@@ -300,7 +300,7 @@ def test_schema_three_upgrade_backfills_history_without_touching_model_data(tmp_
     folder = tmp_path / "knowledge_graph"
     folder.mkdir()
     with sqlite3.connect(folder / "graph.sqlite3") as db:
-        db.executescript(SCHEMA.replace(JOURNAL_SCHEMA, "").replace(RECOVERY_SCHEMA, "").replace(REVISION_SCHEMA, "").replace("user_version=6", "user_version=3"))
+        db.executescript(SCHEMA.replace(JOURNAL_SCHEMA, "").replace(RECOVERY_SCHEMA, "").replace(REVISION_SCHEMA, "").replace("user_version=7", "user_version=3"))
         db.execute("INSERT INTO graph_versions VALUES('old','n','published','f',?,'{}',?,?,'{}')", (encode(IDENTITY), now(), now()))
         db.execute("INSERT INTO graph_novels VALUES('n','old')")
     storage = GraphStorage(tmp_path)
@@ -309,7 +309,7 @@ def test_schema_three_upgrade_backfills_history_without_touching_model_data(tmp_
         assert storage.active("n") == "old"
         assert GraphRevisions(storage).history("n", IDENTITY)["items"][0]["operation"] == "build"
         with storage.connect() as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 6
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 7
     finally:
         storage.close()
 

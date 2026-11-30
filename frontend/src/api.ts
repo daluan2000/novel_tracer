@@ -11,7 +11,7 @@ import type {
 } from './types'
 import type { GraphFilters, GraphGroup, GraphNode, GraphPage, GraphResult, GraphStatus, GraphJob, GraphUnresolved, GraphHistory,
   GraphMergeRequest, GraphMergePreview, GraphCorrection, GraphMutation, GraphFailurePage, GraphRequestPage, GraphRequestFilters,
-  GraphRequestDetail, GraphBuildLogPage, GraphSkipRequest, GraphSkipPreview, GraphCoverage, GraphCoveragePage } from './graphTypes'
+  GraphRequestDetail, GraphBuildLogPage, GraphSkipRequest, GraphSkipPreview, GraphCoverage, GraphCoveragePage, GraphEventPage } from './graphTypes'
 
 export class ApiError extends Error {
   constructor(
@@ -65,8 +65,10 @@ export const graphApi = {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
     }),
   coverage: (id: string, version: string, offset = 0) => request<GraphCoveragePage>(`${graphBase(id)}/coverage?${new URLSearchParams({ version, offset: String(offset), limit: '20' })}`),
-  failures: (id: string, jobId: string, offset = 0, includeSkipped = false) => request<GraphFailurePage>(
-    `${graphBase(id)}/builds/${encodeURIComponent(jobId)}/failures?offset=${offset}&limit=20${includeSkipped ? '&include_skipped=true' : ''}`),
+  failures: (id: string, jobId: string, offset = 0, includeSkipped = false, phase = '') => request<GraphFailurePage>(
+    `${graphBase(id)}/builds/${encodeURIComponent(jobId)}/failures?offset=${offset}&limit=20${includeSkipped ? '&include_skipped=true' : ''}${phase ? `&phase=${encodeURIComponent(phase)}` : ''}`),
+  events: (id: string, jobId: string, phase = '', level = '', offset = 0) => request<GraphEventPage>(
+    `${graphBase(id)}/builds/${encodeURIComponent(jobId)}/events?${new URLSearchParams({ offset: String(offset), limit: '20', ...(phase ? { phase } : {}), ...(level ? { level } : {}) })}`),
   history: (id: string, offset = 0) => request<GraphHistory>(`${graphBase(id)}/history?offset=${offset}&limit=20`),
   previewMerge: (id: string, body: GraphMergeRequest) => request<GraphMergePreview>(`${graphBase(id)}/merges/preview`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),

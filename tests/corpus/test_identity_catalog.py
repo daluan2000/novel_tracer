@@ -232,7 +232,7 @@ def test_schema_two_migration_preserves_graph_and_adds_pending_tables(tmp_path):
     folder = tmp_path / "knowledge_graph"
     folder.mkdir()
     with sqlite3.connect(folder / "graph.sqlite3") as db:
-        db.executescript(SCHEMA.replace(JOURNAL_SCHEMA, "").replace(RECOVERY_SCHEMA, "").replace(IDENTITY_SCHEMA, "").replace(REVISION_SCHEMA, "").replace("user_version=6", "user_version=2"))
+        db.executescript(SCHEMA.replace(JOURNAL_SCHEMA, "").replace(RECOVERY_SCHEMA, "").replace(IDENTITY_SCHEMA, "").replace(REVISION_SCHEMA, "").replace("user_version=7", "user_version=2"))
         db.execute("INSERT INTO graph_versions VALUES('v','n','published','f','{}','{}',?,NULL,'{}')", (now(),))
         db.execute("INSERT INTO graph_novels VALUES('n','v')")
     storage = GraphStorage(tmp_path)
@@ -240,7 +240,7 @@ def test_schema_two_migration_preserves_graph_and_adds_pending_tables(tmp_path):
     try:
         assert storage.active("n") == "v"
         with storage.connect() as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 6
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 7
             assert db.execute("SELECT COUNT(*) FROM graph_source_mentions").fetchone()[0] == 0
     finally:
         storage.close()

@@ -23,7 +23,7 @@ export interface GraphEdge {
 }
 export interface GraphMeta {
   graph_version: string; truncated: boolean; truncation_reason: string | null; search_complete: boolean
-  source_complete?: boolean; skipped_unit_count?: number; skipped_characters?: number
+  source_complete?: boolean; processing_complete?: boolean; skipped_by_phase?: Partial<Record<GraphJob['phase'], number>>; skipped_unit_count?: number; skipped_characters?: number
 }
 export interface GraphResult extends GraphMeta {
   nodes: GraphNode[]; edges: GraphEdge[]; paths: Array<{ node_ids: string[]; edge_ids: string[] }>
@@ -63,10 +63,13 @@ export interface GraphBuildFailure {
   location: { chunk_id?: string; section_id?: string; section_title?: string | null; start_char?: number; end_char?: number } | null
   error: GraphRequestError
   latest_attempt_id?: string | null; disposition?: 'pending' | 'skipped'; can_skip?: boolean; can_undo?: boolean
+  skip_blocked_reason?: string | null; undo_blocked_reason?: string | null
 }
 export interface GraphFailurePage { items: GraphBuildFailure[]; total: number; offset: number; limit: number }
-export interface GraphCoverage { source_complete: boolean; skipped_unit_count: number; skipped_characters: number }
-export interface GraphSkipRange { unit_id: string; input_hash: string; section_id: string; section_title?: string | null; start_char: number; end_char: number; reason?: string; created_at?: string }
+export interface GraphCoverage { source_complete: boolean; processing_complete?: boolean; skipped_by_phase?: Partial<Record<GraphJob['phase'], number>>; skipped_unit_count: number; skipped_characters: number }
+export interface GraphSkipRange { unit_id: string; input_hash: string; phase?: GraphJob['phase']; section_id?: string; section_title?: string | null; start_char?: number; end_char?: number; impact_summary?: string; affected_mention_count?: number; affected_entity_count?: number; reason?: string; created_at?: string }
+export interface GraphStageEvent { event_id: number; code: string; level: string; created_at: string; phase: GraphJob['phase'] | null; details: Record<string, unknown> }
+export interface GraphEventPage { items: GraphStageEvent[]; total: number; offset: number; limit: number }
 export interface GraphCoveragePage extends GraphCoverage { items: GraphSkipRange[]; total: number; offset: number; limit: number }
 export interface GraphRequestSnapshot { model: string; messages: Array<{ role: string; content: unknown }>; tools?: unknown[]; tool_choice?: unknown; parameters?: Record<string, unknown>; schema_name?: string }
 export interface GraphRequestLog {
@@ -82,6 +85,7 @@ export interface GraphRequestDetail {
   content_origin: 'captured' | 'reconstructed' | 'unavailable'; reconstruction_limits: string[]
   decisions: Array<{ decision_id: number; action: 'skip' | 'undo'; reason: string; created_at: string }>
   can_skip: boolean; can_undo: boolean; location: GraphSkipRange | null; core_text?: string
+  skip_blocked_reason?: string | null; undo_blocked_reason?: string | null
 }
 export interface GraphRequestFilters { job_id?: string; status?: string; phase?: string; unit_id?: string; error_code?: string; started_after?: string; started_before?: string }
 export interface GraphBuildLogPage { items: Array<{ job_id: string; version: string; status: string; created_at: string }>; total: number; offset: number; limit: number }

@@ -1,27 +1,37 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import type { GraphProgress, GraphStatus } from '../graphTypes'
 import PanelDrawer from './PanelDrawer.vue'
 import GraphBuildFailures from './GraphBuildFailures.vue'
 import GraphRequestLogs from './GraphRequestLogs.vue'
 import GraphCoverageNotice from './GraphCoverageNotice.vue'
+import GraphStageLogs from './GraphStageLogs.vue'
 const props = withDefaults(defineProps<{ status: GraphStatus; busy: boolean; running: boolean; active?: boolean; novelId?: string }>(), { active: true })
 const emit = defineEmits<{ build: [mode: 'start' | 'resume' | 'rebuild']; stop: []; refresh: [] }>()
 const tab = ref('usage'), optionsOpen = ref(false)
+const failurePhase = ref(''), eventsOpen = ref(false)
+watch(failurePhase, phase => { if (phase === 'materializing' || phase === 'publishing') eventsOpen.value = true })
+const failures = ref<InstanceType<typeof GraphBuildFailures> | null>(null)
+function showFailures(phase: string) { failurePhase.value = phase; tab.value = 'diagnostics'; if (phase === 'materializing' || phase === 'publishing') eventsOpen.value = true }
+async function requestAction(unit: string, undo = false) {
+  failurePhase.value = ({ extract: 'extracting', catalog: 'cataloging', link: 'linking', audit: 'auditing', resolve: 'resolving' } as Record<string, string>)[unit.split(':')[0]!] || ''
+  tab.value = 'diagnostics'; await nextTick()
+  if (undo) await failures.value?.undo(unit); else await failures.value?.review([unit])
+}
 const detailScroll = ref<HTMLElement | null>(null)
 watch(tab, () => { if (detailScroll.value) detailScroll.value.scrollTop = 0 })
 const historyUnit = ref(''), historyKey = ref(0)
 function showHistory(unit: string) { historyUnit.value = unit; historyKey.value++; tab.value = 'requests' }
-watch(() => props.novelId, () => { historyUnit.value = ''; historyKey.value = 0; tab.value = 'usage' })
+watch(() => [props.novelId, props.status.job?.job_id], () => { historyUnit.value = ''; historyKey.value = 0; failurePhase.value = ''; eventsOpen.value = false; tab.value = 'usage' })
 const typeLabels: Record<string, string> = { person: '人物', place: '地点', organization: '组织', item: '物品', skill: '功法', concept: '专有概念' }
 const phases = { extracting: '收集原文提及与事实候选', resolving: '核对人物与事物的身份', cataloging: '建立全书身份目录', linking: '绑定具体提及', auditing: '复核身份与规范名称', materializing: '保存图谱', publishing: '发布版本' }
 const states = { queued: '等待构建', building: '构建中', stopping: '等待当前请求结束', completed: '已完成', failed: '构建失败', stopped: '已停止' }
 const buildErrors: Record<string, string> = {
-  graph_units_pending: '当前阶段其余批次已保存，仍有失败批次待处理。请查看“异常诊断”，处理原因后继续构建。',
+  graph_units_pending: '当前阶段其余批次已保存，仍有失败批次待处理。请查看“错误请求”，处理原因后继续构建。',
   graph_model_server_error: '模型服务持续异常，已保留进度，请稍后继续构建。',
   graph_model_quota_exceeded: '模型额度不足，请检查账户余额或配额后继续。',
   graph_model_invalid_request: '模型或接口参数不被服务支持，请检查配置后继续。',
-  graph_model_content_rejected: '供应商拒绝处理当前片段，请在异常诊断中查看错误码。',
+  graph_model_content_rejected: '供应商拒绝处理当前片段，请在“错误请求”中查看错误码。',
   graph_structured_output_failed: '模型连续返回不符合结构要求的结果，格式重试次数已用尽。已保存完成的批次，点击“继续构建”可重试当前片段。',
   graph_model_timeout: '当前片段的模型请求超时。已完成批次已保存，点击“继续构建”可复用结果，并自动缩小较大的失败片段。',
   graph_model_output_limit: '当前片段的模型输出未完整返回。已保存完成的批次；继续构建会使用片段编号精简抽取，并自动缩小较大的片段。',
@@ -29,7 +39,7 @@ const buildErrors: Record<string, string> = {
   graph_model_rate_limited: '模型服务请求受限，请稍后继续构建。',
   graph_model_connection_failed: '无法连接模型服务，请检查网络及服务地址后继续。',
   service_interrupted: '服务已重启，已保存完成的批次，点击“继续构建”可恢复。',
-  graph_build_failed: '构建处理发生异常，已保存完成的批次。请查看构建诊断及后端日志后继续。',
+  graph_build_failed: '构建处理发生异常，已保存完成的批次。请查看“错误请求”中的阶段日志后继续。',
   graph_extraction_processing_failed: '抽取结果处理失败，模型成功返回的候选已缓存。修复后继续构建可复用缓存。',
   graph_checkpoint_invalid: '已缓存的片段与当前原文或数据格式不匹配，请检查图谱数据。',
 }
@@ -52,7 +62,7 @@ const eventLabels: Record<string, string> = {
   graph_extraction_compact_fallback: '已切换为精简抽取，使用片段编号引用原文',
   graph_extraction_capacity_split: '实体或关系较密集，已自动拆分片段',
   graph_extraction_capacity_saved: '最小片段实体或关系较密集，已保存所有通过校验的候选',
-  graph_build_failed: '构建处理发生异常，请查看后端日志',
+  graph_build_failed: '构建处理发生异常，请查看诊断详情',
   graph_model_output_limit: '模型响应达到输出上限，未形成完整结果',
   graph_model_timeout: '模型请求超时',
   structured_output_retry: '模型返回格式不完整，正在重试',
@@ -82,9 +92,10 @@ const progressStages = computed(() => {
   const job = props.status.job
   if (!job) return []
   return [
-    { label: '原文抽取', progress: job.extraction }, { label: '身份消歧', progress: job.resolution },
-    { label: '身份目录', progress: job.catalog }, { label: '提及绑定', progress: job.binding }, { label: '身份复核', progress: job.audit },
-  ].filter((item): item is { label: string; progress: GraphProgress } => !!item.progress && item.progress.total > 0)
+    { label: '原文抽取', phase: 'extracting', progress: job.extraction },
+    { label: '身份消歧', phase: 'resolving', progress: job.catalog ? undefined : job.resolution },
+    { label: '身份目录', phase: 'cataloging', progress: job.catalog }, { label: '提及绑定', phase: 'linking', progress: job.binding }, { label: '身份复核', phase: 'auditing', progress: job.audit },
+  ].filter((item): item is { label: string; phase: string; progress: GraphProgress } => !!item.progress && item.progress.total > 0)
 })
 const stageOrder = ['extracting', 'cataloging', 'linking', 'auditing', 'resolving', 'materializing', 'publishing'] as const
 </script>
@@ -104,12 +115,12 @@ const stageOrder = ['extracting', 'cataloging', 'linking', 'auditing', 'resolvin
     <GraphCoverageNotice v-if="status.job" :novel-id="novelId || status.job.novel_id || ''" :version="status.job.graph_version" :coverage="status.job.coverage" :active="active" /><p v-if="status.job?.error_code" class="notice warning" role="alert">{{ buildErrors[status.job.error_code] || '构建未能完成，已保存进度。请检查模型配置后继续构建。' }}</p>
     <p v-if="status.job?.can_resume" class="muted-caption">继续构建会复用成功批次，只请求未完成的内容。</p>
     <p v-if="running && status.job?.failed_unit_count" class="notice" role="status">{{ status.job.recovery_state === 'supplementing' ? '正在集中补跑失败批次' : '正在处理当前阶段的其他批次' }} · {{ status.job.failed_unit_count }} 批待处理</p>
-    <ol v-if="status.job" class="build-stage-track"><li v-for="phase in stageOrder" :key="phase" :class="{ active: status.job.phase === phase, done: status.job.status === 'completed' || stageOrder.indexOf(phase) < stageOrder.indexOf(status.job.phase) }"><i />{{ phases[phase] }}</li></ol>
+    <ol v-if="status.job" class="build-stage-track"><li v-for="phase in stageOrder" :key="phase" :class="{ active: status.job.phase === phase, done: status.job.status === 'completed' || stageOrder.indexOf(phase) < stageOrder.indexOf(status.job.phase) }"><i /><button class="build-stage-button" :aria-label="`查看${phases[phase]}的错误与日志`" @click="showFailures(phase)">{{ phases[phase] }}</button></li></ol>
     <nav class="segmented-tabs" aria-label="构建详情"><button v-for="item in [{id:'usage',label:'进度与用量'},{id:'quality',label:'质量校验'},{id:'diagnostics',label:'错误请求'},{id:'requests',label:'请求日志'}]" :key="item.id" :aria-current="tab === item.id ? 'page' : undefined" @click="tab = item.id">{{ item.label }}</button></nav>
     <div ref="detailScroll" class="build-detail-scroll"><div v-show="tab === 'usage'" class="build-usage"><template v-if="status.job">      <div class="graph-progress" aria-live="polite">
         <dl class="build-metric-grid"><div><dt>模型请求</dt><dd>{{ status.job.usage.request_count.toLocaleString() }}<small> 次</small></dd></div><div><dt>累计耗时</dt><dd>{{ status.job.elapsed_seconds.toFixed(1) }}<small> 秒</small></dd></div><div><dt>已报告输入</dt><dd>{{ status.job.usage.reported_input_tokens.toLocaleString() }}<small> Token</small></dd></div><div><dt>已报告输出</dt><dd>{{ status.job.usage.reported_output_tokens.toLocaleString() }}<small> Token</small></dd></div></dl>
         <p class="muted-caption">请求失败 {{ status.job.usage.failed_request_count }} 次 · 任务中断 {{ status.job.interruption_count ?? 0 }} 次 · 当前待补跑 {{ status.job.failed_unit_count ?? 0 }} 批</p>
-        <div class="build-progress-grid"><div v-for="stage in progressStages" :key="stage.label" class="build-progress-card"><div><strong>{{ stage.label }}</strong><span>{{ stage.progress.completed }} / {{ stage.progress.total }}</span><small v-if="stage.progress.failed || stage.progress.pending || stage.progress.skipped">待处理 {{ stage.progress.pending ?? 0 }} · 待补跑 {{ stage.progress.failed ?? 0 }} · 人工跳过 {{ stage.progress.skipped ?? 0 }}</small></div><div class="build-progress-track" role="progressbar" :aria-label="stage.label" :aria-valuenow="stage.progress.completed + (stage.progress.skipped || 0)" :aria-valuemax="stage.progress.total" aria-valuemin="0"><span :style="{width: `${Math.min(100, (stage.progress.completed + (stage.progress.skipped || 0)) / stage.progress.total * 100)}%`}" /></div></div></div>
+        <div class="build-progress-grid"><div v-for="stage in progressStages" :key="stage.label" class="build-progress-card"><div><strong>{{ stage.label }}</strong><span>{{ stage.progress.completed }} / {{ stage.progress.total }}</span><small v-if="stage.progress.failed || stage.progress.pending || stage.progress.skipped">待处理 {{ stage.progress.pending ?? 0 }} · 待补跑 {{ stage.progress.failed ?? 0 }} · 人工跳过 {{ stage.progress.skipped ?? 0 }}</small></div><div class="build-progress-track" role="progressbar" :aria-label="stage.label" :aria-valuenow="stage.progress.completed + (stage.progress.skipped || 0)" :aria-valuemax="stage.progress.total" aria-valuemin="0"><span :style="{width: `${Math.min(100, (stage.progress.completed + (stage.progress.skipped || 0)) / stage.progress.total * 100)}%`}" /></div><button class="text-button" :aria-label="`查看${stage.label}错误`" @click="showFailures(stage.phase)">查看错误与日志</button></div></div>
         <p class="muted-caption">批次可能按文本密度细分；只有发布完成才表示全流程完成。</p>
         <p v-if="status.job.extraction.cached" class="notice">另有 {{ status.job.extraction.cached }} 批成功返回的候选已缓存，继续处理可复用。</p>
         <p v-if="status.job.usage.unknown_request_count" class="notice">{{ status.job.usage.unknown_request_count }} 次请求用量未知。超时或供应商未返回用量的请求无法统计 token，可能已产生消耗；继续构建会复用已完成批次。</p>
@@ -125,20 +136,21 @@ const stageOrder = ['extracting', 'cataloging', 'linking', 'auditing', 'resolvin
       </section>
 <p v-if="!quality" class="compact-empty">完成抽取后，这里会显示实体筛选和身份校验结果。</p></div>
       <div v-show="tab === 'diagnostics'" class="build-diagnostics-page">
-        <GraphBuildFailures :novel-id="novelId || status.job?.novel_id || ''" :job="status.job" :active="active && tab === 'diagnostics'" @changed="emit('refresh')" @history="showHistory" />
-        <details v-if="status.job?.events.length" :key="`${novelId}/${status.job.job_id}`" class="build-event-details">
+        <div class="build-diagnostic-filters"><label>构建阶段<select v-model="failurePhase"><option value="">全部阶段</option><option v-for="(label, phase) in phases" :key="phase" :value="phase">{{ label }}</option></select></label><span>查看阶段内的失败批次和构建日志</span></div>
+        <GraphBuildFailures ref="failures" :novel-id="novelId || status.job?.novel_id || ''" :job="status.job" :phase="failurePhase" :active="active && tab === 'diagnostics'" @changed="emit('refresh')" @history="showHistory" />
+        <details v-if="status.job" :key="`${novelId}/${status.job.job_id}`" class="build-event-details" :open="eventsOpen" @toggle="eventsOpen = ($event.target as HTMLDetailsElement).open">
           <summary>
-            <span class="build-event-title">构建诊断<span>最近 {{ status.job.events.length }} 条</span></span>
+            <span class="build-event-title">阶段日志与诊断<span>错误详情 · 历史事件</span></span>
             <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m6 8 4 4 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </summary>
           <div class="build-event-content">
             <p>过滤项是校验后未采纳的候选；本次停止原因见上方提示。</p>
-            <ul><li v-for="(event, i) in status.job.events" :key="i">{{ eventLabel(event.code) }}</li></ul>
+            <ul v-if="!eventsOpen && !failurePhase"><li v-for="(event, i) in status.job.events" :key="i">{{ eventLabel(event.code) }}</li></ul>
+            <GraphStageLogs v-if="eventsOpen" :novel-id="novelId || status.job.novel_id || ''" :job-id="status.job.job_id" :phase="failurePhase" :active="active && tab === 'diagnostics'" :revision="`${status.job.status}/${status.job.usage.request_count}/${status.job.events.length}/${status.job.coverage?.skipped_unit_count}`" :label="eventLabel" />
           </div>
         </details>
-        <p v-else class="build-events-empty">暂无构建诊断记录。</p>
       </div>
-      <div v-show="tab === 'requests'"><GraphRequestLogs :novel-id="novelId || status.job?.novel_id || ''" :active="active && tab === 'requests'" :unit-id="historyUnit" :history-key="historyKey" :request-count="status.job?.usage.request_count" /></div></div>
+      <div v-show="tab === 'requests'"><GraphRequestLogs :novel-id="novelId || status.job?.novel_id || ''" :active="active && tab === 'requests'" :unit-id="historyUnit" :history-key="historyKey" :request-count="status.job?.usage.request_count" @skip="unit => requestAction(unit)" @undo="unit => requestAction(unit, true)" /></div></div>
     <PanelDrawer :open="active && optionsOpen" title="构建说明与参数" @close="optionsOpen = false">      <p>{{ status.model_name || '聊天模型未配置' }} · {{ status.source_characters.toLocaleString() }} 字 · 预计 {{ status.estimated_extraction_units }} 个抽取批次</p>
       <div class="graph-build-options"><p class="graph-notice">连接失败或服务端错误最多额外重试 2 次；每个叶子批次每轮最多 8 次请求。当前阶段结束后，可重试的失败批次最多自动补跑 1 轮；未补齐且未经人工跳过的批次会阻止发布。</p>
       <p v-if="status.max_output_tokens" class="graph-notice">单次输出最多 {{ status.max_output_tokens }} token · 请求超时上限 {{ status.request_timeout_seconds }} 秒。较大片段超时或输出达到上限时自动拆分；其他超时最多额外重试 {{ status.timeout_retries }} 次。</p>
@@ -151,6 +163,11 @@ const stageOrder = ['extracting', 'cataloging', 'linking', 'auditing', 'resolvin
 
 <style scoped>
 .build-diagnostics-page { width: 100%; max-width: 1280px; min-width: 0; margin-inline: auto; }
+.build-stage-button { padding: 4px 0; border: 0; color: inherit; background: transparent; font: inherit; text-align: left; }
+.build-stage-button:hover { text-decoration: underline; text-underline-offset: 4px; }
+.build-diagnostic-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px; margin-bottom: 24px; color: var(--muted); font-size: 12px; }
+.build-diagnostic-filters label { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.build-diagnostic-filters select { max-width: 100%; min-height: 42px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 7px; color: var(--ink); background: var(--surface); }
 .build-event-details { margin-top: 24px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); overflow-wrap: anywhere; }
 .build-event-details summary { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 56px; padding: 14px 20px; border-radius: 10px; list-style: none; cursor: pointer; }
 .build-event-details summary::-webkit-details-marker { display: none; }

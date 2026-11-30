@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from datetime import datetime, timezone
 
 from .models import GraphError
 from .ontology import digest
+from .stages import permissions, unit_phase
 
 
 JOURNAL_SCHEMA = """
@@ -31,13 +33,16 @@ def timestamp():
 
 def coverage_summary(counts):
     return {"source_complete": counts.get("source_complete", True),
+            "processing_complete": counts.get("processing_complete", counts.get("source_complete", True)),
+            "skipped_by_phase": counts.get("skipped_by_phase", {"extracting": counts["skipped_unit_count"]} if counts.get("skipped_unit_count") else {}),
             "skipped_unit_count": counts.get("skipped_unit_count", 0),
             "skipped_characters": counts.get("skipped_characters", 0)}
 
 
 def covered_characters(ranges):
     end, characters = -1, 0
-    for item in sorted(ranges, key=lambda r: r["start_char"]):
+    for item in sorted((r for r in ranges if r.get("start_char") is not None and r.get("end_char") is not None
+                        and r.get("phase", "extracting") == "extracting"), key=lambda r: r["start_char"]):
         characters += max(0, item["end_char"] - max(item["start_char"], end))
         end = max(end, item["end_char"])
     return characters
@@ -51,7 +56,10 @@ def refresh_coverage(db, version):
     ranges = [{**json.loads(r["location_json"]), "unit_id": r["unit_id"], "reason": r["reason"],
                "decision_id": r["decision_id"], "created_at": r["created_at"]} for r in rows]
     counts = json.loads(db.execute("SELECT counts_json FROM graph_versions WHERE version=?", (version,)).fetchone()[0])
-    counts.update(source_complete=not ranges, skipped_unit_count=len(ranges), skipped_characters=covered_characters(ranges), skipped_ranges=ranges)
+    by_phase = dict(Counter(r.get("phase") or unit_phase(r["unit_id"]) for r in ranges))
+    counts.update(source_complete=not by_phase.get("extracting"), processing_complete=not ranges,
+                  skipped_by_phase=by_phase, skipped_unit_count=len(ranges),
+                  skipped_characters=covered_characters(ranges), skipped_ranges=ranges)
     db.execute("UPDATE graph_versions SET counts_json=? WHERE version=?", (json.dumps(counts, ensure_ascii=False), version))
     return {**coverage_summary(counts), "ranges": ranges}
 
@@ -95,6 +103,36 @@ class RequestJournal:
                               (novel_id, limit, offset)).fetchall()
             total = db.execute("SELECT COUNT(*) FROM graph_jobs WHERE novel_id=?", (novel_id,)).fetchone()[0]
         return {"items": [dict(row) for row in rows], "offset": offset, "limit": limit, "total": total}
+
+    def events(self, novel_id, job_id, *, phase=None, level=None, offset=0, limit=20):
+        from .recovery import safe_message
+        clauses, params = ["job_id=?"], [job_id]
+        if phase:
+            clauses.append("json_extract(details_json,'$.phase')=?")
+            params.append(phase)
+        if level:
+            clauses.append("level=?")
+            params.append(level)
+        where = " WHERE " + " AND ".join(clauses)
+        with self.storage.connect() as db:
+            if not db.execute("SELECT 1 FROM graph_jobs WHERE novel_id=? AND job_id=?", (novel_id, job_id)).fetchone():
+                raise GraphError("graph_object_not_found", "构建任务不存在。", 404)
+            rows = db.execute("SELECT * FROM graph_events" + where + " ORDER BY event_id DESC LIMIT ? OFFSET ?", (*params, limit, offset)).fetchall()
+            total = db.execute("SELECT COUNT(*) FROM graph_events" + where, params).fetchone()[0]
+        def clean(value):
+            if isinstance(value, str):
+                return safe_message(value)
+            if isinstance(value, dict):
+                return {k: clean(v) for k, v in value.items()}
+            if isinstance(value, list):
+                return [clean(v) for v in value]
+            return value
+        items = []
+        for row in rows:
+            details = clean(json.loads(row["details_json"]) if row["details_json"] else {})
+            items.append({"event_id": row["event_id"], "code": row["code"], "level": row["level"],
+                          "created_at": row["created_at"], "phase": details.get("phase"), "details": details})
+        return {"items": items, "offset": offset, "limit": limit, "total": total}
 
     @staticmethod
     def _summary(row):
@@ -158,32 +196,32 @@ class RequestJournal:
                          (novel_id, job_id)).fetchone()
         latest = db.execute("SELECT job_id FROM graph_jobs WHERE novel_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1", (novel_id,)).fetchone()
         if (row is None or row["version"] != expected_version or row["state"] != "staging"
-                or row["status"] not in {"failed", "stopped"} or row["phase"] != "extracting" or latest[0] != job_id):
-            raise GraphError("graph_skip_conflict", "仅当前已停止或失败、尚未进入身份处理的构建可处理跳过；请刷新状态。")
+                or row["status"] not in {"failed", "stopped"} or not latest or latest[0] != job_id):
+            raise GraphError("graph_skip_conflict", "仅当前已停止或失败、尚未发布的构建可处理跳过；请刷新状态。")
         return row
 
     def decisions(self, novel_id, job_id, version, locations, *, action="skip", reason="", preview=False):
         with self.storage.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            self._editable(db, novel_id, job_id, version)
+            job = self._editable(db, novel_id, job_id, version)
             selected = []
             for unit_id, location in locations.items():
                 unit = db.execute("SELECT * FROM graph_units WHERE version=? AND unit_id=?", (version, unit_id)).fetchone()
-                failure = db.execute("SELECT 1 FROM graph_unit_recovery WHERE version=? AND unit_id=? AND failed=1", (version, unit_id)).fetchone()
                 decision = db.execute("SELECT * FROM graph_unit_decisions WHERE version=? AND unit_id=? ORDER BY decision_id DESC LIMIT 1", (version, unit_id)).fetchone()
                 already = action == "skip" and unit and unit["status"] == "skipped" and decision and decision["action"] == "skip" and decision["input_hash"] == unit["input_hash"]
-                valid = unit and unit["kind"] == "extract" and unit["input_hash"] == location["input_hash"]
+                allowed = permissions(db, novel_id, job_id, version, unit_id)
+                valid = unit and unit["input_hash"] == location["input_hash"]
                 if action == "skip":
-                    valid = valid and (already or (unit["status"] == "pending" and failure))
+                    valid = valid and (allowed["can_skip"] or (already and allowed["can_undo"]))
                 else:
-                    valid = valid and unit["status"] == "skipped" and decision and decision["action"] == "skip"
+                    valid = valid and allowed["can_undo"]
                 if not valid:
-                    raise GraphError("graph_skip_conflict", "所选批次已变化，或不是可处理的失败抽取叶子批次；请刷新。")
+                    raise GraphError("graph_skip_conflict", allowed["skip_blocked_reason" if action == "skip" else "undo_blocked_reason"] or "所选批次已变化；请刷新。")
                 selected.append((unit, location, already))
             if preview:
                 return {"graph_version": version, "unit_count": len(selected), "items": [location for _, location, _ in selected],
                         "skipped_characters": covered_characters([location for _, location, _ in selected]),
-                        "message": "跳过后允许发布缺少这些范围抽取结果的图谱。"}
+                        "message": "跳过后允许发布处理不完整的图谱。仅跳过所选批次，后续阶段仍可独立处理相关内容。"}
             changed = 0
             for unit, location, already in selected:
                 if already:
@@ -202,5 +240,5 @@ class RequestJournal:
             if changed:
                 db.execute("INSERT INTO graph_events(job_id,code,level,created_at,details_json) VALUES(?,?,?,?,?)",
                            (job_id, "graph_units_skipped" if action == "skip" else "graph_skip_undone", "info", timestamp(),
-                            json.dumps({"unit_ids": list(locations), "reason": reason}, ensure_ascii=False)))
+                            json.dumps({"unit_ids": list(locations), "reason": reason, "phase": job["phase"]}, ensure_ascii=False)))
         return coverage

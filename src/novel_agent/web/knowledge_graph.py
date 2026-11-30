@@ -10,6 +10,8 @@ from fastapi.responses import JSONResponse
 
 from novel_agent.corpus.knowledge_graph.models import BuildRequest, GraphError, MergeEntitiesRequest, RevisionRequest, SkipUnitsRequest
 
+GraphPhase = Literal["extracting", "cataloging", "linking", "auditing", "resolving", "materializing", "publishing"]
+
 
 def graph_router(service):
     router = APIRouter(prefix="/api/novels/{novel_id}/graph", tags=["knowledge-graph"])
@@ -53,8 +55,13 @@ def graph_router(service):
         return call(lambda: service.stop(novel_id, job_id))
 
     @router.get("/builds/{job_id}/failures")
-    def failures(novel_id: str, job_id: str, offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=100), include_skipped: bool = False):
-        return call(lambda: service.failures(novel_id, job_id, offset, limit, include_skipped))
+    def failures(novel_id: str, job_id: str, offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=100), include_skipped: bool = False, phase: GraphPhase | None = None):
+        return call(lambda: service.failures(novel_id, job_id, offset, limit, include_skipped, phase))
+
+    @router.get("/builds/{job_id}/events")
+    def events(novel_id: str, job_id: str, phase: GraphPhase | None = None, level: Literal["info", "warning", "error"] | None = None,
+               offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=100)):
+        return call(lambda: service.events(novel_id, job_id, phase=phase, level=level, offset=offset, limit=limit))
 
     @router.get("/builds")
     def builds(novel_id: str, offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=100)):

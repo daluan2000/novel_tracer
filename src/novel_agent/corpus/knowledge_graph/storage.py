@@ -11,6 +11,7 @@ from pathlib import Path
 from .models import GraphError
 from .ontology import digest, normalize
 from .journal import JOURNAL_SCHEMA, coverage_summary, refresh_coverage
+from .stages import STAGE_SCHEMA, SKIPPED, PHASE_STAGE, unit_stage
 
 
 def now() -> str:
@@ -147,7 +148,7 @@ CREATE TABLE graph_evidence_spans (
  section_order INTEGER NOT NULL, payload TEXT NOT NULL,
  PRIMARY KEY(version,group_id,span_index),
  FOREIGN KEY(version,group_id) REFERENCES graph_evidence_groups(version,group_id) ON DELETE CASCADE);
-""" + PHASE_SCHEMA + ";\n" + IDENTITY_SCHEMA + REVISION_SCHEMA + RECOVERY_SCHEMA + JOURNAL_SCHEMA + "\nPRAGMA user_version=6;\nCOMMIT;\n"
+""" + PHASE_SCHEMA + ";\n" + IDENTITY_SCHEMA + REVISION_SCHEMA + RECOVERY_SCHEMA + JOURNAL_SCHEMA + ";\n" + STAGE_SCHEMA + ";\nPRAGMA user_version=7;\nCOMMIT;\n"
 
 
 class GraphStorage:
@@ -204,7 +205,7 @@ class GraphStorage:
                     if statement.strip():
                         db.execute(statement)
                 db.execute("PRAGMA user_version=3")
-            elif version not in {3, 4, 5, 6}:
+            elif version not in {3, 4, 5, 6, 7}:
                 raise GraphError("graph_storage_unavailable", "图谱数据库版本不兼容。", 503)
             if version in {1, 2, 3}:
                 if not db.in_transaction:
@@ -237,6 +238,12 @@ class GraphStorage:
                     if statement.strip():
                         db.execute(statement)
                 db.execute("PRAGMA user_version=6")
+            db.execute(STAGE_SCHEMA)
+            for stage_job in db.execute("SELECT job_id,version,phase FROM graph_jobs j WHERE NOT EXISTS (SELECT 1 FROM graph_stage_progress s WHERE s.job_id=j.job_id)").fetchall():
+                reached = max([PHASE_STAGE.get(stage_job["phase"], 0), *[
+                    unit_stage(unit[0]) for unit in db.execute("SELECT unit_id FROM graph_units WHERE version=?", (stage_job["version"],))]])
+                db.execute("INSERT INTO graph_stage_progress VALUES(?,?) ON CONFLICT(job_id) DO UPDATE SET stage=MAX(stage,excluded.stage)", (stage_job["job_id"], reached))
+            db.execute("PRAGMA user_version=7")
             # Preserve published legacy snapshots without inventing lost merges.
             previous = {}
             for row in db.execute("SELECT * FROM graph_versions WHERE state IN ('published','superseded','invalid') ORDER BY COALESCE(published_at,created_at),rowid").fetchall():
@@ -296,6 +303,8 @@ class GraphStorage:
     @retry_busy
     def event(self, job_id: str, code: str, level: str = "info", details: dict | None = None):
         with self.connect() as db:
+            job = db.execute("SELECT phase FROM graph_jobs WHERE job_id=?", (job_id,)).fetchone()
+            details = {"phase": job[0] if job else None, **(details or {})}
             db.execute("INSERT INTO graph_events(job_id,code,level,created_at,details_json) VALUES(?,?,?,?,?)",
                        (job_id, code, level, now(), encode(details) if details else None))
 
@@ -327,13 +336,20 @@ class GraphStorage:
             records.extend((version, f"resolve:identity:{i}", "resolve", entity_count + i, "", "pending", "{}")
                            for i in range(identity_count))
             db.executemany("INSERT OR IGNORE INTO graph_units VALUES(?,?,?,?,?,?,?)", records)
-            return {row["unit_id"]: {"input_hash": row["input_hash"], "result": json.loads(row["result_json"])}
-                    for row in db.execute("SELECT unit_id,input_hash,result_json FROM graph_units WHERE version=? AND kind IN ('resolve','resolve_batch','resolve_prediction') AND status='completed'", (version,))}
+            return {row["unit_id"]: {"input_hash": row["input_hash"], "result": SKIPPED if row["status"] == "skipped" else json.loads(row["result_json"])}
+                    for row in db.execute("SELECT unit_id,input_hash,result_json,status FROM graph_units WHERE version=? AND kind IN ('resolve','resolve_batch','resolve_prediction') AND status IN ('completed','skipped')", (version,))}
 
     def identity_checkpoints(self, version: str) -> dict:
         with self.connect() as db:
-            return {r["unit_id"]: {"input_hash": r["input_hash"], "result": json.loads(r["result_json"])}
-                    for r in db.execute("SELECT * FROM graph_units WHERE version=? AND kind IN ('cataloging','linking','auditing') AND status='completed'", (version,))}
+            return {r["unit_id"]: {"input_hash": r["input_hash"], "result": SKIPPED if r["status"] == "skipped" else json.loads(r["result_json"])}
+                    for r in db.execute("SELECT * FROM graph_units WHERE version=? AND kind IN ('cataloging','linking','auditing') AND status IN ('completed','skipped')", (version,))}
+
+    @retry_busy
+    def advance_stage(self, job_id, stage, phase):
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("INSERT INTO graph_stage_progress VALUES(?,?) ON CONFLICT(job_id) DO UPDATE SET stage=MAX(stage,excluded.stage)", (job_id, stage))
+            db.execute("UPDATE graph_jobs SET phase=?,updated_at=? WHERE job_id=?", (phase, now(), job_id))
 
     @retry_busy
     def save_identity(self, version: str, result):
@@ -439,14 +455,17 @@ class GraphStorage:
         with self.connect() as db:
             db.execute("UPDATE graph_unit_recovery SET failed=0 WHERE version=? AND unit_id=?", (version, unit_id))
 
-    def failures(self, version, offset=0, limit=20, include_skipped=False):
+    def failures(self, version, offset=0, limit=20, include_skipped=False, phase=None):
         with self.connect() as db:
             condition = "(r.failed=1 OR (? AND EXISTS (SELECT 1 FROM graph_units u WHERE u.version=r.version AND u.unit_id=r.unit_id AND u.status='skipped')))"
+            if phase:
+                condition += " AND r.phase=?"
+            params = (version, include_skipped, *([phase] if phase else []))
             rows = db.execute("SELECT r.*, (SELECT COUNT(*) FROM graph_attempts a WHERE a.version=r.version AND a.unit_id=r.unit_id) attempts "
                               ", (SELECT attempt_id FROM graph_attempts a WHERE a.version=r.version AND a.unit_id=r.unit_id ORDER BY rowid DESC LIMIT 1) latest_attempt_id "
                               "FROM graph_unit_recovery r WHERE version=? AND " + condition + " ORDER BY updated_at DESC,unit_id LIMIT ? OFFSET ?",
-                              (version, include_skipped, limit, offset)).fetchall()
-            total = db.execute("SELECT COUNT(*) FROM graph_unit_recovery r WHERE version=? AND " + condition, (version, include_skipped)).fetchone()[0]
+                              (*params, limit, offset)).fetchall()
+            total = db.execute("SELECT COUNT(*) FROM graph_unit_recovery r WHERE version=? AND " + condition, params).fetchone()[0]
         return {"items": [{"unit_id": row["unit_id"], "phase": row["phase"], "attempts": row["attempts"],
                            "round": row["round"], "updated_at": row["updated_at"],
                            "latest_attempt_id": row["latest_attempt_id"], "disposition": "pending" if row["failed"] else "skipped",

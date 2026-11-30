@@ -122,6 +122,30 @@ describe('graph build failure diagnostics', () => {
     wrapper.unmount()
   })
 
+  it('previews a binding failure without inventing a character range', async () => {
+    const binding = { ...failure, unit_id: 'link:1', phase: 'linking' as const, location: null, can_skip: true }
+    vi.mocked(graphApi.failures).mockResolvedValue({ items: [binding], total: 1, offset: 0, limit: 20 })
+    vi.mocked(graphApi.skipPreview).mockResolvedValue({ graph_version: 'v1', unit_count: 1, skipped_characters: 0, message: '仅跳过此请求', items: [{ unit_id: 'link:1', input_hash: 'h', phase: 'linking', affected_mention_count: 16, impact_summary: '相关提及保留为待确认。' }] })
+    const wrapper = mount(GraphBuildFailures, { props: { novelId: 'n', job: { ...job, phase: 'linking' }, phase: 'linking', active: true } })
+    await flushPromises()
+    expect(graphApi.failures).toHaveBeenCalledWith('n', 'j1', 0, false, 'linking')
+    await wrapper.findAll('button').find(button => button.text() === '预览跳过此批次')!.trigger('click'); await flushPromises()
+    expect(wrapper.text()).toContain('涉及 16 处提及')
+    expect(wrapper.text()).toContain('相关提及保留为待确认')
+    expect(wrapper.text()).not.toContain('核心字符')
+    expect(wrapper.text()).not.toContain('undefined')
+    wrapper.unmount()
+  })
+
+  it('explains why a pending batch cannot be skipped', async () => {
+    vi.mocked(graphApi.failures).mockResolvedValue({ items: [{ ...failure, can_skip: false, skip_blocked_reason: '构建仍在运行，请先停止构建。' }], total: 1, offset: 0, limit: 20 })
+    const wrapper = mount(GraphBuildFailures, { props: { novelId: 'n', job: { ...job, status: 'building' }, active: true } })
+    await flushPromises()
+    expect(wrapper.find('input[aria-label="选择 extract:261:0"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('无法跳过：构建仍在运行，请先停止构建。')
+    wrapper.unmount()
+  })
+
   it('ignores an outdated response after a job switch', async () => {
     let resolveOld!: (value: { items: GraphBuildFailure[]; total: number; offset: number; limit: number }) => void
     vi.mocked(graphApi.failures).mockReturnValueOnce(new Promise(resolve => { resolveOld = resolve }))

@@ -5,12 +5,12 @@ import type { GraphFailurePage, GraphJob, GraphSkipPreview, GraphSkipRequest } f
 import GraphRequestDetail from './GraphRequestDetail.vue'
 import PanelDrawer from './PanelDrawer.vue'
 
-const props = defineProps<{ novelId: string; job: GraphJob | null; active: boolean }>()
+const props = defineProps<{ novelId: string; job: GraphJob | null; active: boolean; phase?: string }>()
 const emit = defineEmits<{ changed: []; history: [unit: string] }>()
 const page = ref<GraphFailurePage | null>(null), offset = ref(0), loading = ref(false), error = ref('')
 const showSkipped = ref(false), selected = ref(new Set<string>()), busy = ref(false), attemptId = ref('')
 const preview = ref<GraphSkipPreview | null>(null), decision = ref<GraphSkipRequest | null>(null), reason = ref(''), success = ref('')
-const phases: Record<string, string> = { extracting: '原文抽取', cataloging: '身份目录', linking: '提及绑定', auditing: '身份复核' }
+const phases: Record<string, string> = { extracting: '原文抽取', cataloging: '身份目录', linking: '提及绑定', auditing: '身份复核', resolving: '身份消歧', materializing: '保存图谱', publishing: '发布版本' }
 let sequence = 0, decisionSequence = 0
 const identity = computed(() => `${props.novelId}/${props.job?.job_id || ''}`)
 watch(identity, () => { sequence++; decisionSequence++; busy.value = false; offset.value = 0; page.value = null; error.value = ''; loading.value = false; selected.value = new Set(); attemptId.value = ''; preview.value = null; success.value = '' })
@@ -19,16 +19,22 @@ async function load() {
   if (!props.active || !props.job || !props.novelId) { loading.value = false; return }
   loading.value = true; error.value = ''
   try {
-    const result = showSkipped.value ? await graphApi.failures(props.novelId, props.job.job_id, offset.value, true) : await graphApi.failures(props.novelId, props.job.job_id, offset.value)
+    const result = props.phase ? await graphApi.failures(props.novelId, props.job.job_id, offset.value, showSkipped.value, props.phase)
+      : showSkipped.value ? await graphApi.failures(props.novelId, props.job.job_id, offset.value, true) : await graphApi.failures(props.novelId, props.job.job_id, offset.value)
     if (current !== sequence) return
     if (offset.value > 0 && offset.value >= result.total) {
       offset.value = Math.max(0, Math.floor((result.total - 1) / 20) * 20)
-    } else page.value = result
+    } else {
+      page.value = result
+      const unavailable = new Set(result.items.filter(item => !item.can_skip).map(item => item.unit_id))
+      selected.value = new Set([...selected.value].filter(unit => !unavailable.has(unit)))
+    }
   } catch (reason) {
     if (current === sequence) error.value = reason instanceof Error ? reason.message : '失败批次加载失败。'
   } finally { if (current === sequence) loading.value = false }
 }
-watch(() => [identity.value, props.active, props.job?.failed_unit_count, props.job?.usage.request_count, props.job?.coverage?.skipped_unit_count, offset.value, showSkipped.value], load, { immediate: true })
+watch(() => props.phase, () => { offset.value = 0; page.value = null; selected.value = new Set() })
+watch(() => [identity.value, props.active, props.phase, props.job?.status, props.job?.phase, props.job?.failed_unit_count, props.job?.usage.request_count, props.job?.coverage?.skipped_unit_count, offset.value, showSkipped.value], load, { immediate: true })
 function toggle(unit: string, checked: boolean) {
   const next = new Set(selected.value)
   if (checked && next.size < 100) next.add(unit); else next.delete(unit)
@@ -59,13 +65,14 @@ async function save(undoUnit?: string) {
   finally { if (current === decisionSequence) busy.value = false }
 }
 onBeforeUnmount(() => { sequence++; decisionSequence++ })
+defineExpose({ review, undo: save })
 </script>
 
 <template>
   <section class="build-failures" aria-label="失败批次">
     <header class="failure-heading">
       <h3>{{ showSkipped ? '失败与已跳过批次' : '失败批次' }}<span v-if="page" class="failure-count">{{ page.total }}</span></h3>
-      <p>自动补跑后仍失败的批次，可查看请求与原文后人工跳过。跳过范围将缺少抽取结果，历史失败记录仍保留。</p>
+      <p>各模型处理阶段的失败批次均可查看请求与错误，停止或失败后可人工跳过当前阶段的批次。历史失败记录仍保留。</p>
     </header>
     <div class="failure-toolbar">
       <label class="failure-filter"><input v-model="showSkipped" type="checkbox">显示已跳过批次</label>
@@ -81,6 +88,7 @@ onBeforeUnmount(() => { sequence++; decisionSequence++ })
     <div v-else-if="page && !page.total" class="failure-empty">
       <strong>{{ showSkipped ? '暂无失败或已跳过批次' : '暂无待处理的失败批次' }}</strong>
       <p>历史失败请求可在“请求日志”中查看。</p>
+      <p v-if="phase === 'materializing' || phase === 'publishing'">此阶段为必要系统步骤，不支持跳过。错误详情见下方阶段日志，处理原因后点击“继续构建”。</p>
     </div>
     <p v-else-if="!job" class="failure-empty">还没有构建任务。构建后的失败批次会显示在这里。</p>
     <ol v-if="page?.items.length" class="failure-list" :aria-busy="loading">
@@ -107,6 +115,8 @@ onBeforeUnmount(() => { sequence++; decisionSequence++ })
           <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="7.5" stroke="currentColor" stroke-width="1.4"/><path d="M10 9v4m0-6.5v.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
           <span>{{ failure.error.fatal ? '请先检查模型服务或配置，再继续构建。' : failure.error.retryable ? '自动补跑未恢复时，可处理原因后继续构建。' : '此错误不会自动重试，请先处理供应商拒绝原因。' }}</span>
         </p>
+        <p v-if="!failure.can_skip && failure.disposition !== 'skipped' && failure.skip_blocked_reason" class="failure-blocked">无法跳过：{{ failure.skip_blocked_reason }}</p>
+        <p v-if="failure.disposition === 'skipped' && !failure.can_undo && failure.undo_blocked_reason" class="failure-blocked">无法撤销：{{ failure.undo_blocked_reason }}</p>
         <div class="failure-card-actions">
           <div class="failure-inspect-actions">
             <button v-if="failure.latest_attempt_id" class="button secondary" @click="attemptId = failure.latest_attempt_id">查看请求内容与错误</button>
@@ -126,7 +136,17 @@ onBeforeUnmount(() => { sequence++; decisionSequence++ })
     </div>
     <GraphRequestDetail :novel-id="novelId" :attempt-id="attemptId" :open="active && !!attemptId" allow-actions @close="attemptId = ''" @history="unit => { attemptId = ''; emit('history', unit) }" @skip="unit => review([unit])" @undo="save" />
     <PanelDrawer :open="active && !!preview" title="确认人工跳过" @close="!busy && (preview = null)">
-      <template v-if="preview"><p>{{ preview.message }}</p><p>所选 {{ preview.unit_count }} 个批次，共 {{ (preview.skipped_characters ?? preview.items.reduce((n, item) => n + item.end_char - item.start_char, 0)) }} 个核心字符。保存后不会自动请求模型。</p><ul><li v-for="item in preview.items" :key="item.unit_id">{{ item.section_title || item.section_id }} · {{ item.unit_id }} · 字符 {{ item.start_char }}—{{ item.end_char }}</li></ul><label class="field"><span>处理备注（可选）</span><textarea v-model="reason" maxlength="1000" rows="3" /></label><p v-if="error" role="alert" class="field-error">{{ error }}</p><button class="button primary" :disabled="busy" @click="save()">{{ busy ? '正在保存…' : `确认跳过 ${preview.unit_count} 个批次` }}</button><button class="text-button" :disabled="busy" @click="preview = null">取消</button></template>
+      <template v-if="preview">
+        <p>{{ preview.message }}</p><p>所选 {{ preview.unit_count }} 个批次。保存后不会自动请求模型，请点击“继续构建”处理剩余内容。</p>
+        <p v-if="preview.skipped_characters">其中 {{ preview.skipped_characters.toLocaleString() }} 个核心字符未完成抽取。</p>
+        <ul class="skip-preview-items"><li v-for="item in preview.items" :key="item.unit_id">
+          <strong>{{ phases[item.phase || 'extracting'] }}</strong> · <code>{{ item.unit_id }}</code>
+          <p v-if="item.start_char !== undefined && item.end_char !== undefined">{{ item.section_title || item.section_id }} · 字符 {{ item.start_char }}—{{ item.end_char }}</p>
+          <p v-if="item.affected_mention_count !== undefined">涉及 {{ item.affected_mention_count }} 处提及</p><p v-if="item.affected_entity_count !== undefined">涉及 {{ item.affected_entity_count }} 条实体记录</p>
+          <p>{{ item.impact_summary || '此范围将缺少抽取结果。' }}</p>
+        </li></ul>
+        <label class="field"><span>处理备注（可选）</span><textarea v-model="reason" maxlength="1000" rows="3" /></label><p v-if="error" role="alert" class="field-error">{{ error }}</p><button class="button primary" :disabled="busy" @click="save()">{{ busy ? '正在保存…' : `确认跳过 ${preview.unit_count} 个批次` }}</button><button class="text-button" :disabled="busy" @click="preview = null">取消</button>
+      </template>
     </PanelDrawer>
   </section>
 </template>
@@ -164,6 +184,10 @@ onBeforeUnmount(() => { sequence++; decisionSequence++ })
 .is-skipped .failure-status { color: var(--muted); background: var(--surface-soft); }
 .failure-summary { margin: 16px 0 6px; color: var(--ink); font-size: 15px; font-weight: 500; line-height: 1.7; }
 .failure-location { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.8; }
+.failure-blocked { margin: 12px 0 0; color: var(--amber); font-size: 12px; line-height: 1.8; }
+.skip-preview-items { padding-left: 18px; font-size: 13px; overflow-wrap: anywhere; }
+.skip-preview-items li { margin: 16px 0; }
+.skip-preview-items p { margin: 6px 0; color: var(--muted); }
 .failure-metadata { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 24px; margin: 20px 0 16px; padding: 16px; border-radius: 8px; background: var(--paper); }
 .failure-metadata > div { min-width: 0; }
 .failure-metadata dt { margin-bottom: 5px; color: var(--muted); font-size: 12px; }
