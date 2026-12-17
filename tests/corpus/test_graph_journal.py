@@ -105,7 +105,7 @@ def test_skip_undo_publish_and_history_preserve_partial_coverage(tmp_path, monke
         assert client.get(base + '/requests', params={'job_id': failed['job_id']}).json()['total'] == 3
 
 
-def test_missing_request_snapshot_reconstruction_is_labelled_and_hash_checked(tmp_path, monkeypatch):
+def test_missing_request_snapshot_keeps_only_verified_source(tmp_path, monkeypatch):
     app, _, _ = failed_fixture(tmp_path, monkeypatch)
     with TestClient(app) as client:
         novel = upload(client, source(2)); base = f'/api/novels/{novel}/graph'
@@ -114,13 +114,13 @@ def test_missing_request_snapshot_reconstruction_is_labelled_and_hash_checked(tm
         with app.state.knowledge_graph.storage.connect() as db:
             db.execute('DELETE FROM graph_attempt_content WHERE attempt_id=?', (attempt['attempt_id'],))
         detail = client.get(base + '/requests/' + attempt['attempt_id']).json()
-        assert detail['content_origin'] == 'reconstructed' and detail['reconstruction_limits']
+        assert detail['content_origin'] == 'unavailable' and detail['request'] is None
         assert '批次0' in detail['core_text']
         with app.state.knowledge_graph.storage.connect() as db:
             db.execute("UPDATE graph_units SET input_hash='changed' WHERE version=? AND unit_id=?", (attempt['graph_version'], attempt['unit_id']))
         unavailable = client.get(base + '/requests/' + attempt['attempt_id']).json()
         assert unavailable['content_origin'] == 'unavailable' and unavailable['request'] is None
-        assert not unavailable['can_skip']
+        assert not unavailable['can_skip'] and unavailable['location_error']
 
 
 def test_structured_correction_messages_and_returned_text_are_saved(tmp_path, monkeypatch):

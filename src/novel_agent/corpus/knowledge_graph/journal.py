@@ -33,16 +33,16 @@ def timestamp():
 
 def coverage_summary(counts):
     return {"source_complete": counts.get("source_complete", True),
-            "processing_complete": counts.get("processing_complete", counts.get("source_complete", True)),
-            "skipped_by_phase": counts.get("skipped_by_phase", {"extracting": counts["skipped_unit_count"]} if counts.get("skipped_unit_count") else {}),
+            "processing_complete": counts.get("processing_complete", True),
+            "skipped_by_phase": counts.get("skipped_by_phase", {}),
             "skipped_unit_count": counts.get("skipped_unit_count", 0),
             "skipped_characters": counts.get("skipped_characters", 0)}
 
 
 def covered_characters(ranges):
     end, characters = -1, 0
-    for item in sorted((r for r in ranges if r.get("start_char") is not None and r.get("end_char") is not None
-                        and r.get("phase", "extracting") == "extracting"), key=lambda r: r["start_char"]):
+    spans = (r for r in ranges if r.get("start_char") is not None and r.get("end_char") is not None)
+    for item in sorted(spans, key=lambda r: r["start_char"]):
         characters += max(0, item["end_char"] - max(item["start_char"], end))
         end = max(end, item["end_char"])
     return characters
@@ -56,7 +56,7 @@ def refresh_coverage(db, version):
     ranges = [{**json.loads(r["location_json"]), "unit_id": r["unit_id"], "reason": r["reason"],
                "decision_id": r["decision_id"], "created_at": r["created_at"]} for r in rows]
     counts = json.loads(db.execute("SELECT counts_json FROM graph_versions WHERE version=?", (version,)).fetchone()[0])
-    by_phase = dict(Counter(r.get("phase") or unit_phase(r["unit_id"]) for r in ranges))
+    by_phase = dict(Counter(r["phase"] for r in ranges))
     counts.update(source_complete=not by_phase.get("extracting"), processing_complete=not ranges,
                   skipped_by_phase=by_phase, skipped_unit_count=len(ranges),
                   skipped_characters=covered_characters(ranges), skipped_ranges=ranges)
@@ -188,7 +188,7 @@ class RequestJournal:
             return {"attempt": self._summary(row), "request": blob(row["request_hash"]),
                     "response": blob(row["response_hash"]), "error": json.loads(row["details_json"]) if row["details_json"] else {},
                     "content_origin": "captured" if row["request_hash"] else "unavailable",
-                    "reconstruction_limits": [], "decisions": decisions}
+                    "decisions": decisions}
 
     @staticmethod
     def _editable(db, novel_id, job_id, expected_version):

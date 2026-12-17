@@ -434,26 +434,13 @@ class KnowledgeGraphService:
         attempt = detail["attempt"]
         job = self.storage.job(novel_id, attempt["job_id"])
         detail.update(self._unit_permissions(novel_id, job, attempt["unit_id"]), location=None)
-        if attempt["unit_id"].startswith("extract:"):
-            try:
-                window, location = self._request_window(novel_id, attempt["graph_version"], attempt["unit_id"])
-                detail["location"] = location
-                detail["core_text"] = self.novels.get(novel_id).corpus.document.source.text[window.start:window.end]
-                if detail["request"] is None:
-                    with self.storage.connect() as db:
-                        model = json.loads(db.execute("SELECT model_identity FROM graph_versions WHERE version=?", (attempt["graph_version"],)).fetchone()[0])
-                    detail["request"] = {"model": model["model_name"], "messages": [
-                        {"role": "system", "content": EXTRACTION_PROMPT},
-                        {"role": "user", "content": encode(window.payload(self.novels.get(novel_id).corpus))}],
-                        "tools": [INDEX_TOOL]}
-                    detail["content_origin"] = "reconstructed"
-                    detail["reconstruction_limits"] = ["原文及位置已通过检查点哈希验证；提示词为当前标准模板。", "当时实际抽取格式、生成参数、工具选择和重试纠错消息未保存。"]
-            except GraphError as exc:
-                detail["can_skip"] = detail["can_undo"] = False
-                detail["skip_blocked_reason"] = detail["undo_blocked_reason"] = str(exc)
-                detail["reconstruction_limits"] = [str(exc)]
-        elif detail["request"] is None:
-            detail["reconstruction_limits"] = ["此历史请求未保存内容，无法可靠还原。"]
+        try:
+            window, detail["location"] = self._request_window(novel_id, attempt["graph_version"], attempt["unit_id"])
+            detail["core_text"] = self.novels.get(novel_id).corpus.document.source.text[window.start:window.end]
+        except GraphError as exc:
+            detail["can_skip"] = detail["can_undo"] = False
+            detail["skip_blocked_reason"] = detail["undo_blocked_reason"] = str(exc)
+            detail["location_error"] = str(exc)
         return detail
 
     def skip_units(self, novel_id, job_id, body, *, preview=False, undo=False):

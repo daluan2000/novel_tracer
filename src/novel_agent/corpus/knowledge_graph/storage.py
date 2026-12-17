@@ -71,7 +71,7 @@ CREATE TABLE graph_unit_recovery (
 CREATE INDEX graph_failed_units ON graph_unit_recovery(version,failed,updated_at);
 """
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 SCHEMA = """
 CREATE TABLE graph_versions (
@@ -119,14 +119,13 @@ CREATE TABLE graph_mentions (
 CREATE INDEX graph_mention_range ON graph_mentions(version,entity_id,section_order);
 CREATE TABLE graph_relations (
  version TEXT NOT NULL, relation_id TEXT NOT NULL, source_id TEXT NOT NULL, target_id TEXT NOT NULL,
- relation_type TEXT NOT NULL,
- PRIMARY KEY(version,relation_id), CHECK(source_id != target_id),
- UNIQUE(version,source_id,relation_type,target_id),
+ relation_type TEXT NOT NULL CHECK(relation_type = 'related'),
+ PRIMARY KEY(version,relation_id), CHECK(source_id < target_id),
+ UNIQUE(version,source_id,target_id),
  FOREIGN KEY(version,source_id) REFERENCES graph_entities(version,entity_id),
  FOREIGN KEY(version,target_id) REFERENCES graph_entities(version,entity_id));
 CREATE INDEX graph_sources ON graph_relations(version,source_id);
 CREATE INDEX graph_targets ON graph_relations(version,target_id);
-CREATE INDEX graph_relation_types ON graph_relations(version,relation_type,relation_id);
 CREATE TABLE graph_evidence_groups (
  version TEXT NOT NULL, group_id TEXT NOT NULL, relation_id TEXT NOT NULL,
  first_section INTEGER NOT NULL, last_section INTEGER NOT NULL, evidence_hash TEXT NOT NULL,
@@ -192,8 +191,8 @@ class GraphStorage:
 
     def _initialize(self, db, version):
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
-        legacy = 1 <= version <= 7 and {"graph_versions", "graph_novels"}.issubset(tables)
-        if not (version == 0 and not tables) and not legacy:
+        reset = 1 <= version < SCHEMA_VERSION and {"graph_versions", "graph_novels"}.issubset(tables)
+        if not (version == 0 and not tables) and not reset:
             raise GraphError("graph_storage_unavailable", "图谱数据库版本不兼容。", 503)
         db.execute("PRAGMA foreign_keys=OFF")
         db.execute("PRAGMA secure_delete=ON")
@@ -203,7 +202,7 @@ class GraphStorage:
         db.executescript("BEGIN IMMEDIATE;\n" + drops + SCHEMA
                          + f"PRAGMA user_version={SCHEMA_VERSION};\nCOMMIT;")
         db.execute("PRAGMA foreign_keys=ON")
-        if legacy:
+        if reset:
             db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
     def close(self):

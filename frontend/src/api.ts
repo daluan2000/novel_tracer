@@ -45,7 +45,6 @@ function graphParams(version: string, filters: GraphFilters = {}, extra: Record<
   if (filters.startChapterId) params.set('startChapterId', filters.startChapterId)
   if (filters.endChapterId) params.set('endChapterId', filters.endChapterId)
   filters.entityTypes?.forEach(type => params.append('entity_type', type))
-  filters.relationTypes?.forEach(type => params.append('relation_type', type))
   return params
 }
 const graphBase = (id: string) => `/api/novels/${encodeURIComponent(id)}/graph`

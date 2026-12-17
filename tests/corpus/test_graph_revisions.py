@@ -9,7 +9,7 @@ from pydantic import ValidationError
 from fastapi.testclient import TestClient
 
 from novel_agent.corpus.knowledge_graph.models import GraphError, MergeEntitiesRequest
-from novel_agent.corpus.knowledge_graph.revisions import GraphRevisions, load_snapshot, merge_snapshot
+from novel_agent.corpus.knowledge_graph.revisions import GraphRevisions, load_snapshot, merge_entities_snapshot
 from novel_agent.corpus.knowledge_graph.storage import GraphStorage, encode, now
 from novel_agent.web.app import create_app
 from test_knowledge_graph import ScriptModel, upload, wait_job
@@ -39,14 +39,13 @@ def seed(storage, *, variant=None, identity=IDENTITY, apply=False, novel="n"):
         del entities["丙"]
     edges = []
     if variant != "outsider":
-        for index, (left, right, kind) in enumerate([
-            ("甲", "丙", "knows"), ("乙", "丙", "knows"), ("甲", "乙", "disciple_of"),
-            ("丙", "甲", "disciple_of")]):
-            edges.append({"id": version + str(index), "source": entities[left]["id"], "target": entities[right]["id"],
-                          "type": kind, "groups": [[span("证据", 100 + index * 10)]]})
+        for index, (left, right) in enumerate([("甲", "丙"), ("乙", "丙"), ("甲", "乙"), ("乙", "剑")]):
+            source, target = sorted((entities[left]["id"], entities[right]["id"]))
+            edges.append({"id": version + str(index), "source": source, "target": target,
+                          "type": "related", "groups": [[span("证据", 100 + index * 10)]]})
     bundle = {"entities": {e["id"]: e for e in entities.values()}, "relations": edges}
     if variant == "satisfied":
-        merge_snapshot(bundle, entities["甲"]["id"], entities["乙"]["id"], version)
+        merge_entities_snapshot(bundle, [entities["甲"]["id"], entities["乙"]["id"]], entities["乙"]["id"], version, "乙")
     with storage.connect() as db:
         db.execute("INSERT INTO graph_versions VALUES(?,?,'staging','f',?,'{}',?,NULL,'{}')", (version, novel, encode(identity), now()))
         db.execute("INSERT INTO graph_jobs(job_id,novel_id,version,status,created_at,updated_at) VALUES(?,?,?,'building',?,?)", (job, novel, version, now(), now()))
@@ -75,7 +74,8 @@ def snapshot(storage, version):
 
 
 def merge_body(version, entities, source="甲", target="乙", **extra):
-    return MergeEntitiesRequest(version=version, source_id=entities[source]["id"], target_id=entities[target]["id"], **extra)
+    return MergeEntitiesRequest(version=version, entity_ids=[entities[source]["id"], entities[target]["id"]],
+                                canonical_name=target, **extra)
 
 
 def test_merge_updates_all_references_evidence_and_keeps_original_snapshot(graph):
@@ -224,9 +224,9 @@ def test_pending_correction_can_be_skipped_or_replaced_and_wrong_source_is_not_r
 
 def test_merge_guards_and_transaction_rollback(graph, monkeypatch):
     storage, revisions, version, entities = graph
-    for body, code in [(merge_body(version, entities, "甲", "甲"), "graph_invalid_merge"),
-                       (merge_body(version, entities, "甲", "剑"), "graph_invalid_merge"),
-                       (MergeEntitiesRequest(version=version, source_id="missing", target_id=entities["乙"]["id"]), "graph_object_not_found")]:
+    for body, code in [(merge_body(version, entities, "甲", "剑"), "graph_invalid_merge"),
+                       (MergeEntitiesRequest(version=version, entity_ids=["missing", entities["乙"]["id"]],
+                                             canonical_name="乙"), "graph_object_not_found")]:
         with pytest.raises(GraphError) as error:
             revisions.merge("n", body, IDENTITY)
         assert error.value.code == code

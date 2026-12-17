@@ -1,5 +1,9 @@
 import type { NovelChunk } from './types'
 
+export const graphEntityLabels: Record<string, string> = {
+  person: '人物', place: '地点', organization: '组织', item: '物品', other: '其他',
+}
+
 export interface GraphSpan {
   chunk_id: string; section_id: string; section_title: string | null
   start_char: number; end_char: number; start_line: number; end_line: number; quote: string
@@ -70,7 +74,7 @@ export interface GraphRequestLog {
 export interface GraphRequestPage { items: GraphRequestLog[]; total: number; offset: number; limit: number }
 export interface GraphRequestDetail {
   attempt: GraphRequestLog; request: GraphRequestSnapshot | null; response: unknown; error: Partial<GraphRequestError>
-  content_origin: 'captured' | 'reconstructed' | 'unavailable'; reconstruction_limits: string[]
+  content_origin: 'captured' | 'unavailable'; location_error?: string
   decisions: Array<{ decision_id: number; action: 'skip' | 'undo'; reason: string; created_at: string }>
   can_skip: boolean; can_undo: boolean; location: GraphSkipRange | null; core_text?: string
   skip_blocked_reason?: string | null; undo_blocked_reason?: string | null
@@ -89,7 +93,7 @@ export interface GraphStatus {
   revision?: { operation: GraphRevisionOperation; pending_corrections: number }
   ontology: { entity_types: string[]; relation_types: Array<{ type: string; label: string; symmetric: boolean }> }
 }
-export interface GraphFilters { startChapterId?: string; endChapterId?: string; entityTypes?: string[]; relationTypes?: string[] }
+export interface GraphFilters { startChapterId?: string; endChapterId?: string; entityTypes?: string[] }
 export interface GraphContext { span: GraphSpan; chunks: NovelChunk[] }
 
 export type GraphRevisionOperation = 'build' | 'merge' | 'restore' | 'correction'
@@ -113,8 +117,7 @@ export interface GraphMergePreview {
   relation_count_before: number; relation_count_after: number; self_relations_removed: number
 }
 export interface GraphCorrection {
-  id: string; basis_version: string; source_name: string; target_name: string
-  entity_names?: string[]
+  id: string; basis_version: string; entity_names: string[]; target_name: string
   status: 'applied' | 'satisfied' | 'pending' | 'skipped'; reason: string | null
 }
 export interface GraphMutation { graph_version: string; operation: GraphRevisionOperation; details: Record<string, unknown> }

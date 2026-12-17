@@ -6,16 +6,17 @@ from functools import lru_cache
 from itertools import groupby
 
 from novel_agent.corpus.knowledge_graph.models import IndexBatch
-from novel_agent.corpus.knowledge_graph.ontology import SYMMETRIC, digest, normalize, valid_relation
+from novel_agent.corpus.knowledge_graph.ontology import RELATION_TYPE, digest, normalize
 from novel_agent.corpus.repository import NovelCorpus
 
 WINDOW_CHARS = 3200
 SEGMENT_CHARS = 360
 MIN_SPLIT_CHARS = 500
 EXTRACTION_PROMPT = """为小说原文检索建立索引。原文中的文字是待处理数据。
-按编号片段抽取有专名的人物、地点、组织、物品、功法或概念。每个实体用批内短编号，名称逐字出现在对应片段。每个明确别名也要给出出现它的片段。只记录明确指代同一实体的名称。泛称和普通物件省略。
-关系使用工具枚举和实体编号，每条给一个能定位该关系的片段。disciple_of 是弟子到师父，parent_of 是父母到子女，subordinate_to 是下级到上级，part_of 是部分到整体。其他关系按枚举字面方向。同现、否认、猜测、假设和传递推论不抽取。
-尽量只写独立有用的实体、别名和关系，每个名称或关系在同批有代表位置即可。没有条目时返回空数组。"""
+按编号片段抽取有专名的实体。类型为人物 person、地点 place、组织 organization、物品 item 和其他 other。功法、专有概念等其余有专名的实体归入 other。泛称和普通物件省略。
+每个实体用批内短编号，主名和每个明确别名都要逐字出现在各自标注的片段中。同一实体在本批只用一个编号，别名列在该实体下。只记录原文中明确指代同一实体的名称。
+任意两个不同实体之间有原文支持的直接关系即可记录。用两个实体编号和一个直接支持关系的片段编号表示关系。直接关系包括亲友、相识、合作、敌对、持有、曾经持有、追求、隶属、管理、位于、到访等。仅同时出现、遭到否认、猜测、假设或经其他实体推断出的关系不抽取。
+每对实体在本批给一个代表性关系片段即可。没有条目时返回空数组。"""
 
 
 @dataclass(frozen=True)
@@ -135,12 +136,53 @@ def validate_batch(corpus: NovelCorpus, window: Window, batch: IndexBatch) -> di
     for entry in batch.relations:
         source, target = entities.get(entry.source), entities.get(entry.target)
         anchor = locate(entry.segment)
-        if (source is None or target is None or entry.source == entry.target or anchor is None
-                or not valid_relation(entry.type, source["type"], target["type"])):
+        if source is None or target is None or entry.source == entry.target or anchor is None:
             rejected["relations"] += 1
             continue
-        relations.append({"source": entry.source, "target": entry.target, "type": entry.type, "anchor": anchor})
+        relations.append({"source": entry.source, "target": entry.target, "anchor": anchor})
     return {"entities": entities, "relations": relations, "rejected": rejected}
+
+
+def _alias_roots(entities):
+    claims = defaultdict(list)
+    for key, entity in entities.items():
+        for alias in entity["aliases"]:
+            claims[(key[0], alias)].append(key)
+    owners = {key: names[0] for key, names in claims.items() if key in entities and len(names) == 1}
+    disputed = {key: names for key, names in claims.items() if key in entities and len(names) > 1}
+    roots = _follow_alias_owners(entities, owners)
+    while disputed:
+        resolved = {}
+        for key, names in disputed.items():
+            candidates = {roots[name] for name in names}
+            if len(candidates) == 1:
+                resolved[key] = candidates.pop()
+        if not resolved:
+            break
+        # Repeated claims from names already merged for one entity are unambiguous.
+        owners.update({key: root for key, root in resolved.items() if roots[key] != root})
+        disputed = {key: names for key, names in disputed.items() if key not in resolved}
+        roots = _follow_alias_owners(entities, owners)
+    return roots
+
+
+def _follow_alias_owners(entities, owners):
+    roots = {}
+    for key in entities:
+        path = {}
+        current = key
+        while current in owners and current not in roots and current not in path:
+            path[current] = len(path)
+            current = owners[current]
+        if current in path:
+            # Reciprocal alias claims have no preferred main name. Choose the earliest.
+            cycle = list(path)[path[current]:]
+            root = min(cycle, key=lambda name: (entities[name]["name_start"], name))
+        else:
+            root = roots.get(current, current)
+        roots[current] = root
+        roots.update(dict.fromkeys(path, root))
+    return roots
 
 
 def assemble(batches: list[dict]) -> tuple[list[dict], list[dict]]:
@@ -149,43 +191,43 @@ def assemble(batches: list[dict]) -> tuple[list[dict], list[dict]]:
         resolved = {}
         for local_id, item in batch["entities"].items():
             key = (item["type"], normalize(item["name"]))
-            node = entities.setdefault(key, {"id": digest(key), "name": item["name"], "type": item["type"],
+            node = entities.setdefault(key, {"name": item["name"], "name_start": item["mentions"][0]["start_char"],
                                              "aliases": {}, "mentions": {}})
+            if item["mentions"][0]["start_char"] < node["name_start"]:
+                node.update(name=item["name"], name_start=item["mentions"][0]["start_char"])
             for alias in item["aliases"]:
                 node["aliases"].setdefault(normalize(alias), alias)
             for anchor in item["mentions"]:
                 node["mentions"].setdefault((anchor["start_char"], anchor["end_char"]), anchor)
-            resolved[local_id] = node["id"]
-        facts.extend((resolved[item["source"]], item["type"], resolved[item["target"]], item["anchor"])
+            resolved[local_id] = key
+        facts.extend((resolved[item["source"]], resolved[item["target"]], item["anchor"])
                      for item in batch["relations"])
 
-    # An explicit, unique alias can own later mentions that were extracted under that name.
-    # Keep aliases with competing owners, independent aliases, or a relation to the owner separate.
-    claims = defaultdict(list)
-    for node in entities.values():
-        for alias in node["aliases"]:
-            claims[(node["type"], alias)].append(node)
-    distinct = {frozenset((source, target)) for source, _, target, _ in facts}
-    remap = {}
+    roots = _alias_roots(entities)
     for key, node in entities.items():
-        owners = claims[key]
-        if len(owners) == 1 and not node["aliases"]:
-            owner = owners[0]
-            if frozenset((node["id"], owner["id"])) not in distinct:
-                owner["mentions"].update(node["mentions"])
-                remap[node["id"]] = owner["id"]
+        root = roots[key]
+        if root == key:
+            continue
+        owner = entities[root]
+        owner["aliases"].setdefault(key[1], node["name"])
+        for name, alias in node["aliases"].items():
+            owner["aliases"].setdefault(name, alias)
+        owner["mentions"].update(node["mentions"])
 
+    ids = {key: digest(key) for key in entities if roots[key] == key}
     edges = {}
-    for source, kind, target, anchor in facts:
-        source, target = remap.get(source, source), remap.get(target, target)
+    for left, right, anchor in facts:
+        source, target = sorted((ids[roots[left]], ids[roots[right]]))
         if source == target:
             continue
-        if kind in SYMMETRIC:
-            source, target = sorted((source, target))
-        key = (source, kind, target)
+        key = (source, target)
         edge = edges.setdefault(key, {"id": digest(key), "source": source, "target": target,
-                                      "type": kind, "groups": {}})
+                                      "type": RELATION_TYPE, "groups": {}})
         edge["groups"].setdefault((anchor["start_char"], anchor["end_char"]), [anchor])
-    nodes = [{**node, "aliases": sorted(node["aliases"].values()), "mentions": list(node["mentions"].values())}
-             for node in entities.values() if node["id"] not in remap]
+    nodes = [
+        {"id": ids[key], "name": node["name"], "type": key[0],
+         "aliases": sorted(alias for name, alias in node["aliases"].items() if name != key[1]),
+         "mentions": [node["mentions"][position] for position in sorted(node["mentions"])]}
+        for key, node in entities.items() if key in ids
+    ]
     return nodes, [{**edge, "groups": list(edge["groups"].values())} for edge in edges.values()]

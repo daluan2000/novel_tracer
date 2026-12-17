@@ -36,9 +36,10 @@ def sample_batch(payload):
     alias_segment = segment_for("张三又名阿三。")
     if alias_segment is not None:
         entities[0]["aliases"] = [{"name": "阿三", "segment": alias_segment}]
-    relations = [{"source": source, "target": target, "type": kind, "segment": segment}
-                 for source, target, kind, text in (("1", "2", "disciple_of", "张三拜李四为师。"),
-                                                    ("2", "3", "possesses", "李四持有青云剑。"))
+    relations = [{"source": source, "target": target, "segment": segment}
+                 for source, target, text in (("1", "2", "张三拜李四为师。"),
+                                              ("2", "3", "李四持有青云剑。"),
+                                              ("2", "1", "张三与李四再度相遇。"))
                  if (segment := segment_for(text)) is not None]
     return {"entities": entities, "relations": relations}
 
@@ -108,6 +109,10 @@ def test_shared_retrieval_builds_once_per_batch_and_locates_alias_in_other_chapt
     assert status["job"]["usage"]["request_count"] == 2
     assert set(status["job"]["phase_model_seconds"]) == {"extracting"}
     assert status["counts"] == {"entity_count": 3, "relation_count": 2}
+    assert status["ontology"] == {
+        "entity_types": ["person", "place", "organization", "item", "other"],
+        "relation_types": [{"type": "related", "label": "相关", "symmetric": True}],
+    }
 
     second = sections[1].section_id
     assert client.get(base + "/search", params={"q": "阿三", "startChapterId": f"{novel_id}:{second}"}).json()[0]["sources"] == ["graph"]
@@ -131,7 +136,9 @@ def test_graph_path_edges_point_to_original_text(indexed_book):
     source = reader.search("阿三")["items"][0]
     target = reader.search("青云剑")["items"][0]
     result = reader.paths(source["id"], target["id"])
-    assert {edge["type"] for edge in result["edges"]} == {"disciple_of", "possesses"}
+    assert {edge["type"] for edge in result["edges"]} == {"related"}
+    assert len(result["edges"]) == 2
+    assert sorted(edge["evidence_total"] for edge in result["edges"]) == [1, 2]
     assert len(result["paths"]) == 1
     for edge in result["edges"]:
         span = reader.evidence(edge["id"])["items"][0]["spans"][0]
@@ -146,11 +153,11 @@ def test_graph_path_edges_point_to_original_text(indexed_book):
     assert "李四持有青云剑" in result[0]["snippet"]
 
 
-def test_relation_type_can_find_text_without_a_name_match(indexed_book):
-    client, _, base, _, _ = indexed_book
-    hits = client.get(base + "/search", params={"q": "谁是谁的师父"}).json()
-    assert hits[0]["sources"] == ["graph"]
-    assert "张三拜李四为师" in hits[0]["snippet"]
+def test_generic_relation_word_does_not_return_unrelated_edges(indexed_book):
+    client, novel_id, _, _, _ = indexed_book
+    reader = client.app.state.knowledge_graph.capture(novel_id)
+    sections = {section.section_id for section in reader.corpus.document.sections}
+    assert reader.retrieval_locations("他们有什么关系", sections) == []
 
 
 def test_all_search_channels_share_ranking_and_fallback(indexed_book, monkeypatch, tmp_path):
@@ -190,15 +197,60 @@ def test_unique_alias_remaps_relationships_but_conflicts_keep_entities_separate(
         {"id": "1", "name": "张三", "type": "person", "segment": 1, "aliases": [{"name": "阿三", "segment": 1}]},
         {"id": "2", "name": "王五", "type": "person", "segment": 1},
         {"id": "3", "name": "阿三", "type": "person", "segment": 1},
-    ], "relations": [{"source": "3", "target": "2", "type": "disciple_of", "segment": 1}]}
+    ], "relations": [{"source": "3", "target": "2", "segment": 1}]}
     entities, edges = assemble([validate_batch(corpus, window, IndexBatch.model_validate(response))])
     assert {entity["name"] for entity in entities} == {"张三", "王五"}
-    assert edges[0]["source"] == next(entity["id"] for entity in entities if entity["name"] == "张三")
+    assert {edges[0]["source"], edges[0]["target"]} == {e["id"] for e in entities}
     response["entities"].append({"id": "4", "name": "李四", "type": "person", "segment": 1,
                                  "aliases": [{"name": "阿三", "segment": 1}]})
     entities, edges = assemble([validate_batch(corpus, window, IndexBatch.model_validate(response))])
     assert {entity["name"] for entity in entities} == {"张三", "李四", "阿三", "王五"}
-    assert edges[0]["source"] == next(entity["id"] for entity in entities if entity["name"] == "阿三")
+    assert {edges[0]["source"], edges[0]["target"]} == {
+        e["id"] for e in entities if e["name"] in {"阿三", "王五"}
+    }
+
+
+@pytest.mark.parametrize("repeated_claim", [False, True])
+def test_alias_chain_coalesces_nodes_and_keeps_cross_type_edges_and_evidence(tmp_path, repeated_claim):
+    source = tmp_path / "book.txt"
+    extra_alias = "、三爷" if repeated_claim else ""
+    source.write_text(f"第一章 相识\n\n张三又名阿三{extra_alias}，与玉泉门有来往。\n\n"
+                      "第二章 到访\n\n阿三又名三爷。三爷到过松风谷。玉泉门位于松风谷。五行诀影响飞云诀。", encoding="utf-8")
+    corpus = NovelCorpus.from_path(source)
+    first, second = windows(corpus)
+
+    def validate(window, entries, relations):
+        segments = window.payload(corpus)["segments"]
+        def locate(name):
+            return next(segment["id"] for segment in segments if name in segment["text"])
+        return validate_batch(corpus, window, IndexBatch.model_validate({
+            "entities": [{"id": name, "name": name, "type": kind, "segment": locate(name),
+                          "aliases": [{"name": alias, "segment": locate(alias)} for alias in aliases]}
+                         for name, kind, aliases in entries],
+            "relations": [{"source": left, "target": right, "segment": locate(quote)}
+                          for left, right, quote in relations],
+        }))
+
+    batches = [
+        validate(first, [("张三", "person", ["阿三", "三爷"] if repeated_claim else ["阿三"]),
+                         ("玉泉门", "organization", [])],
+                 [("张三", "玉泉门", "与玉泉门有来往")]),
+        validate(second, [("阿三", "person", ["三爷"]), ("三爷", "person", []), ("松风谷", "place", []),
+                          ("玉泉门", "organization", []), ("五行诀", "other", []), ("飞云诀", "other", [])],
+                 [("松风谷", "三爷", "三爷到过松风谷"), ("玉泉门", "松风谷", "玉泉门位于松风谷"),
+                  ("五行诀", "飞云诀", "五行诀影响飞云诀"), ("阿三", "三爷", "阿三又名三爷")]),
+    ]
+    assert all(not any(batch["rejected"].values()) for batch in batches)
+    nodes, edges = assemble(batches)
+    assert {node["name"] for node in nodes} == {"张三", "玉泉门", "松风谷", "五行诀", "飞云诀"}
+    person = next(node for node in nodes if node["name"] == "张三")
+    assert set(person["aliases"]) == {"阿三", "三爷"}
+    assert len(person["mentions"]) == (5 if repeated_claim else 4)
+    names = {node["id"]: node["name"] for node in nodes}
+    assert all(edge["type"] == "related" and edge["source"] < edge["target"] for edge in edges)
+    assert {frozenset((names[edge["source"]], names[edge["target"]])) for edge in edges} == {
+        frozenset(pair) for pair in (("张三", "玉泉门"), ("张三", "松风谷"), ("玉泉门", "松风谷"), ("五行诀", "飞云诀"))
+    }
 
 
 def test_validation_keeps_grounded_aliases_and_rejects_bad_locations(tmp_path):
@@ -209,8 +261,8 @@ def test_validation_keeps_grounded_aliases_and_rejects_bad_locations(tmp_path):
     payload = sample_batch(window.payload(corpus))
     payload["entities"][0]["aliases"].append({"name": "虚构别名", "segment": 1})
     payload["entities"].append({"name": "虚构人物", "id": "4", "type": "person", "segment": 1})
-    payload["relations"].append({"source": "3", "target": "2", "type": "disciple_of", "segment": 1})
-    payload["relations"].append({"source": "1", "target": "2", "type": "disciple_of", "segment": 999})
+    payload["relations"].append({"source": "3", "target": "2", "segment": 999})
+    payload["relations"].append({"source": "4", "target": "2", "segment": 1})
     validated = validate_batch(corpus, window, IndexBatch.model_validate(payload))
     assert validated["rejected"] == {"entities": 1, "aliases": 1, "relations": 2}
     entities, relations = assemble([validated, validated])
@@ -218,8 +270,8 @@ def test_validation_keeps_grounded_aliases_and_rejects_bad_locations(tmp_path):
     assert [e["aliases"] for e in entities if e["name"] == "张三"] == [["阿三"]]
 
 
-@pytest.mark.parametrize("legacy", [1, 5, 7])
-def test_upgrade_removes_old_graph_but_keeps_other_book_data(tmp_path, monkeypatch, legacy):
+@pytest.mark.parametrize("old_version", [7, 8])
+def test_upgrade_removes_old_graph_but_keeps_other_book_data(tmp_path, monkeypatch, old_version):
     monkeypatch.delenv("EMBEDDING_MODEL", raising=False)
     app = create_app(data_root=tmp_path)
     with TestClient(app) as client:
@@ -230,7 +282,7 @@ def test_upgrade_removes_old_graph_but_keeps_other_book_data(tmp_path, monkeypat
         conversation_id = conversation.json()["conversation_id"]
     storage = app.state.knowledge_graph.storage
     with sqlite3.connect(storage.path) as db:
-        db.execute(f"PRAGMA user_version={legacy}")
+        db.execute(f"PRAGMA user_version={old_version}")
         db.execute("CREATE TABLE graph_identity_decisions(payload TEXT)")
         db.execute("INSERT INTO graph_identity_decisions VALUES ('old graph data')")
         db.execute("INSERT INTO graph_versions(version,novel_id,state,fingerprint,source_identity,model_identity,created_at) "

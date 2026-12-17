@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, ref, toRef, watch } from 'vue'
 import { api, ApiError, graphApi } from '../api'
 import type { NovelInfo, SectionItem } from '../types'
-import type { GraphContext, GraphEdge, GraphFilters, GraphGroup, GraphNode, GraphSpan, GraphUnresolved } from '../graphTypes'
+import { graphEntityLabels as typeLabels, type GraphContext, type GraphEdge, type GraphFilters, type GraphGroup, type GraphNode, type GraphSpan, type GraphUnresolved } from '../graphTypes'
 import { useKnowledgeGraph } from '../composables/useKnowledgeGraph'
 import KnowledgeGraphCanvas from './KnowledgeGraphCanvas.vue'
 import GraphEdits from './GraphEdits.vue'
@@ -20,19 +20,17 @@ const novelId = computed(() => props.novel.novel_id)
 const graph = useKnowledgeGraph(toRef(() => props.novel.novel_id))
 const { status, error, busy, loading, running, root, target, candidates, targetCandidates, result } = graph
 const queryText = ref(''), targetText = ref(''), mode = ref<'neighbors' | 'paths'>('neighbors'), depth = ref(1)
-const entityType = ref(''), relationType = ref(''), start = ref(''), end = ref('')
+const entityType = ref(''), start = ref(''), end = ref('')
 const chapters = ref<SectionItem[]>([])
 const chapterError = ref('')
 const selectedEdge = ref<GraphEdge | null>(null)
 const groups = ref<GraphGroup[]>([]), evidenceTotal = ref(0), evidenceBusy = ref(false)
 const context = ref<GraphContext | null>(null)
 const mentionContext = ref<GraphContext | null>(null)
-const typeLabels: Record<string, string> = { person: '人物', place: '地点', organization: '组织', item: '物品', skill: '功法', concept: '专有概念' }
-const labels = computed(() => Object.fromEntries(status.value?.ontology.relation_types.map(r => [r.type, r.label]) || []))
-const symmetric = computed(() => status.value?.ontology.relation_types.filter(r => r.symmetric).map(r => r.type) || [])
+const relationLabel = computed(() => status.value?.ontology.relation_types[0]?.label || '相关')
 const rangeError = computed(() => start.value && end.value && chapters.value.findIndex(c => c.chapter_id === start.value) > chapters.value.findIndex(c => c.chapter_id === end.value) ? '起始章节不能晚于结束章节。' : '')
 const filters = computed<GraphFilters>(() => ({ startChapterId: start.value || undefined, endChapterId: end.value || undefined,
-  entityTypes: entityType.value ? [entityType.value] : [], relationTypes: relationType.value ? [relationType.value] : [] }))
+  entityTypes: entityType.value ? [entityType.value] : [] }))
 let chapterSequence = 0, evidenceSequence = 0
 let searchTimer: ReturnType<typeof setTimeout> | undefined
 let targetTimer: ReturnType<typeof setTimeout> | undefined
@@ -66,7 +64,7 @@ watch(novelId, async id => {
   const sequence = ++chapterSequence
   queryOpen.value = false; inspectorOpen.value = false; mentionOpen.value = false
   queryText.value = ''; targetText.value = ''; start.value = ''; end.value = ''
-  entityType.value = ''; relationType.value = ''; chapters.value = []; chapterError.value = ''
+  entityType.value = ''; chapters.value = []; chapterError.value = ''
   try {
     const all: SectionItem[] = []
     while (true) {
@@ -179,7 +177,6 @@ onBeforeUnmount(() => { disposed = true; chapterSequence++; evidenceSequence++; 
         <label class="field"><span>查询方式</span><select v-model="mode"><option value="neighbors">查看相关人物与事物</option><option value="paths">查找两者之间的联系</option></select></label>
         <details class="graph-filter-details"><summary>按章节、类型与关联层数筛选</summary><div class="graph-filter-grid">
         <label class="field"><span>实体类型</span><select v-model="entityType"><option value="">全部类型</option><option v-for="type in status.ontology.entity_types" :key="type" :value="type">{{ typeLabels[type] || type }}</option></select></label>
-        <label class="field"><span>关系类型</span><select v-model="relationType"><option value="">全部关系</option><option v-for="relation in status.ontology.relation_types" :key="relation.type" :value="relation.type">{{ relation.label }}</option></select></label>
         <label class="field"><span>跳数</span><select v-model="depth"><option v-for="n in [1,2,3]" :key="n" :value="n">{{ n }} 跳</option></select></label>
         <label class="field"><span>起始章节</span><select v-model="start"><option value="">全书开头</option><option v-for="(chapter, i) in chapters" :key="chapter.chapter_id" :value="chapter.chapter_id">{{ i + 1 }} · {{ chapter.title || '无标题区段' }}</option></select></label>
         <label class="field"><span>结束章节</span><select v-model="end"><option value="">全书末尾</option><option v-for="(chapter, i) in chapters" :key="chapter.chapter_id" :value="chapter.chapter_id">{{ i + 1 }} · {{ chapter.title || '无标题区段' }}</option></select></label>
@@ -199,12 +196,12 @@ onBeforeUnmount(() => { disposed = true; chapterSequence++; evidenceSequence++; 
       <p v-if="rangeError || chapterError" class="field-error" role="alert">{{ rangeError || chapterError }}</p>
       <p class="graph-notice filter-range">范围：{{ start ? chapters.find(c => c.chapter_id === start)?.title || '指定起点' : '全书开头' }} — {{ end ? chapters.find(c => c.chapter_id === end)?.title || '指定终点' : '全书末尾' }}。关系以原文为准，章节顺序未必等于故事发生顺序。</p>
 </InspectorPane>
-          <div class="graph-stage"><p v-if="result?.truncated" class="graph-warning" role="status">结果已截断或检索未完成（{{ result.truncation_reason }}），请缩小范围。</p>        <KnowledgeGraphCanvas v-if="result?.edges.length" :result="result" :reset-key="`${root?.id}:${mode}`" :root-id="root?.id" :selected-edge-id="selectedEdge?.id" :labels="labels" :symmetric="symmetric" @node="chooseNode" @clear="clearEdgeSelection" @edge="id => { const edge = result?.edges.find(e => e.id === id); if (edge) selectEdge(edge) }" />
+          <div class="graph-stage"><p v-if="result?.truncated" class="graph-warning" role="status">结果已截断或检索未完成（{{ result.truncation_reason }}），请缩小范围。</p>        <KnowledgeGraphCanvas v-if="result?.nodes.length" :result="result" :reset-key="`${root?.id}:${mode}`" :root-id="root?.id" :selected-edge-id="selectedEdge?.id" :relation-label="relationLabel" @node="chooseNode" @clear="clearEdgeSelection" @edge="id => { const edge = result?.edges.find(e => e.id === id); if (edge) selectEdge(edge) }" />
         <p v-if="result && !result.edges.length" class="graph-notice">{{ mode === 'paths' && result.paths.length ? '起点与终点是同一实体：零跳路径。' : result.search_complete ? '在当前图谱、范围及跳数内未找到关系。' : '本次预算内未找到关系，检索尚未完成。' }}</p>
         <ol v-if="result?.paths.length" class="graph-paths"><li v-for="(path, i) in result.paths" :key="i">{{ path.node_ids.map(name).join(' — ') }}</li></ol>
 <div v-if="!result" class="graph-canvas-empty"><div class="empty-orbit"><i /><i /><i /><span>人物 · 故事 · 联系</span></div><h2>{{ loading ? '正在展开关系…' : '从一个名字，走进故事' }}</h2><p>搜索并选择人物，展开关系与原文依据。</p><button class="button secondary mobile-query-button" @click="queryOpen = true">选择查询实体</button></div></div>
           <InspectorPane :open="active && section === 'explore' && inspectorOpen" title="关系与证据" @close="inspectorOpen = false"><nav class="segmented-tabs" aria-label="图谱检查器"><button :aria-current="inspectorTab === 'relations' ? 'page' : undefined" @click="inspectorTab = 'relations'">关系列表 <span v-if="result">{{ result.edges.length }}</span></button><button :aria-current="inspectorTab === 'evidence' ? 'page' : undefined" @click="inspectorTab = 'evidence'">原文证据</button></nav><template v-if="result">          <section v-show="inspectorTab === 'relations' && result"><ul class="graph-edge-list"><li v-for="edge in result.edges" :key="edge.id"><button type="button" :class="{ selected: selectedEdge?.id === edge.id }" @click="selectEdge(edge)">
-            {{ name(edge.source) }} {{ symmetric.includes(edge.type) ? '↔' : '→' }} {{ name(edge.target) }} · {{ labels[edge.type] || edge.type }}
+            {{ name(edge.source) }} ↔ {{ name(edge.target) }} · {{ relationLabel }}
             <small>{{ edge.evidence_total }} 组原文依据</small>
           </button></li></ul></section>
           <section v-show="inspectorTab === 'evidence'" class="graph-evidence"><p v-if="!selectedEdge">点击关系查看原文。</p><article v-for="group in groups" :key="group.id"><blockquote v-for="(span, i) in group.spans" :key="i"><p>{{ span.quote }}</p><small>{{ span.section_title || span.section_id }} · 行 {{ span.start_line }}–{{ span.end_line }}</small><button class="text-button" @click="readContext(span)">展开原文上下文</button></blockquote></article>

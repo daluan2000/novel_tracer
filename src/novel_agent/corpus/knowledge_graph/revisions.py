@@ -6,7 +6,7 @@ import uuid
 from collections import defaultdict
 
 from .models import GraphError
-from .ontology import SYMMETRIC, digest, normalize
+from .ontology import digest, normalize
 from .storage import encode, now, retry_busy
 from .journal import coverage_summary
 
@@ -34,11 +34,6 @@ def load_snapshot(db, version):
     return {"entities": entities, "relations": relations}
 
 
-def merge_snapshot(snapshot, source_id, target_id, version, canonical_name=None):
-    """Compatibility wrapper for two-entity callers and old recorded fixtures."""
-    return merge_entities_snapshot(snapshot, [source_id, target_id], target_id, version, canonical_name)
-
-
 def rename_entity(entity, canonical_name):
     aliases = {normalize(name): name for name in [*entity["aliases"], entity["name"]]
                if normalize(name) != normalize(canonical_name)}
@@ -46,7 +41,7 @@ def rename_entity(entity, canonical_name):
     entity["name"] = canonical_name
 
 
-def merge_entities_snapshot(snapshot, entity_ids, target_id, version, canonical_name=None):
+def merge_entities_snapshot(snapshot, entity_ids, target_id, version, canonical_name):
     entities = snapshot["entities"]
     selected = set(entity_ids)
     if len(entity_ids) < 2 or len(selected) != len(entity_ids) or target_id not in selected:
@@ -63,27 +58,23 @@ def merge_entities_snapshot(snapshot, entity_ids, target_id, version, canonical_
     target["aliases"] = sorted({name for e in participants for name in [e["name"], *e["aliases"]]})
     target["mentions"] = sorted({mention_key(m, target["type"]): m for e in participants
                                  for m in e["mentions"]}.values(), key=lambda m: m["start_char"])
-    rename_entity(target, canonical_name or target["name"])
+    rename_entity(target, canonical_name)
     for eid in selected - {target_id}:
         del entities[eid]
     remap = lambda eid: target_id if eid in selected else eid
     edges, self_edges = {}, 0
     for edge in snapshot["relations"]:
-        left, right = remap(edge["source"]), remap(edge["target"])
+        left, right = sorted((remap(edge["source"]), remap(edge["target"])))
         if left == right:
             self_edges += 1
             continue
-        if edge["type"] in SYMMETRIC:
-            left, right = sorted((left, right))
-        key = (left, edge["type"], right)
+        key = (left, right)
         merged = edges.setdefault(key, {**edge, "id": digest([version, *key]), "source": left, "target": right, "groups": []})
         for group in edge["groups"]:
             if group not in merged["groups"]:
                 merged["groups"].append(group)
     snapshot["relations"] = list(edges.values())
-    sources = [e for e in summaries if e["id"] != target_id]
-    return {"entities": summaries, "sources": sources,
-            **({"source": sources[0]} if len(sources) == 1 else {}),
+    return {"entities": summaries,
             "target": {"id": target_id, "name": target["name"], "aliases": target["aliases"],
                        "mention_count": len(target["mentions"]), "mention_count_before": target_before},
             "relation_count_before": before, "relation_count_after": len(edges), "self_relations_removed": self_edges}
@@ -183,16 +174,16 @@ class GraphRevisions:
                 if not replaced:
                     raise GraphError("graph_correction_not_found", "待确认人工修正不存在。", 404)
                 rules.remove(replaced)
-            entity_ids = body.merge_ids
+            entity_ids = body.entity_ids
             # An internal anchor preserves IDs; users supply the resulting name.
-            target_id = body.target_id or next((eid for eid in entity_ids if eid in snapshot["entities"]
+            target_id = next((eid for eid in entity_ids if eid in snapshot["entities"]
                 and normalize(snapshot["entities"][eid]["name"]) == normalize(body.canonical_name)), entity_ids[0])
             details = merge_entities_snapshot(snapshot, entity_ids, target_id, body.version, body.canonical_name)
             if preview:
                 return {"graph_version": body.version, **details}
             names = [e["name"] for e in details["entities"]]
             rule = {"id": uuid.uuid4().hex, "basis_version": body.version, "entity_ids": entity_ids,
-                    "target_entity_id": target_id, "entity_names": names, "source_name": "、".join(names), "target_name": details["target"]["name"],
+                    "target_entity_id": target_id, "entity_names": names, "target_name": details["target"]["name"],
                     "source_identity": identity, "status": "applied", "reason": None}
             rules.append(rule)
             version = self._clone(db, row)

@@ -12,11 +12,11 @@ vi.mock('../api', async importOriginal => {
 const novel = { novel_id: 'book-1' } as NovelInfo
 const node: GraphNode = { id: 'a', name: '甲', type: 'person', aliases: [] }
 const span = { chunk_id: 'c1', section_id: 's1', section_title: '第一章', start_char: 0, end_char: 6, start_line: 1, end_line: 1, quote: '甲拜乙为师。' }
-const edge = { id: 'r1', source: 'a', target: 'b', type: 'disciple_of', evidence_total: 1, evidence_groups: [{ id: 'g1', spans: [span] }] }
+const edge = { id: 'r1', source: 'a', target: 'b', type: 'related', evidence_total: 1, evidence_groups: [{ id: 'g1', spans: [span] }] }
 const result: GraphResult = { graph_version: 'v1', truncated: false, truncation_reason: null, search_complete: true,
   nodes: [node, { ...node, id: 'b', name: '乙' }], edges: [edge], paths: [] }
 const status: GraphStatus = { available: true, active_version: 'v1', error_code: null, configured: true, model_name: 'test', source_characters: 100,
-  estimated_extraction_units: 1, job: null, ontology: { entity_types: ['person'], relation_types: [{ type: 'disciple_of', label: '师父是', symmetric: false }] } }
+  estimated_extraction_units: 1, job: null, ontology: { entity_types: ['person', 'place', 'organization', 'item', 'other'], relation_types: [{ type: 'related', label: '相关', symmetric: true }] } }
 beforeEach(() => {
   vi.clearAllMocks()
   vi.mocked(graphApi.status).mockResolvedValue(status)
@@ -199,6 +199,8 @@ describe('KnowledgeGraphPanel', () => {
   it('labels relations and reads original evidence', async () => {
     const wrapper = mount(KnowledgeGraphPanel, { props: { novel }, global: { stubs: { KnowledgeGraphCanvas: true } } })
     await flushPromises()
+    expect(wrapper.find('.graph-filter-grid').text()).toContain('其他')
+    expect(wrapper.find('.graph-filter-grid').text()).not.toContain('关系类型')
     await wrapper.find('.graph-entity-search input').setValue('甲')
     // A filter change triggers search immediately without waiting for debounce.
     await wrapper.find('.graph-controls').findAll('select')[1]!.setValue('person')
@@ -207,6 +209,7 @@ describe('KnowledgeGraphPanel', () => {
     await flushPromises()
     await wrapper.find('.graph-edge-list button').trigger('click')
     await flushPromises()
+    expect(wrapper.find('.graph-edge-list button').text()).toContain('· 相关')
     expect(wrapper.find('.graph-evidence').text()).toContain(span.quote)
     await wrapper.find('.graph-evidence .text-button').trigger('click')
     await flushPromises()

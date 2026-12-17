@@ -46,10 +46,11 @@ def main():
         for i in range(10000):
             for step in (1, 3, 7, 17, 43):
                 target = (i + step) % 9000 if i < 9000 else 9000 + (i - 9000 + step) % 1000
-                relations.append({"id": f"r{i:05d}_{step}", "source": f"n{i:05d}", "target": f"n{target:05d}",
-                    "type": "knows", "groups": [[span]]})
+                left, right = sorted((i, target))
+                relations.append({"id": f"r{i:05d}_{step}", "source": f"n{left:05d}", "target": f"n{right:05d}",
+                    "type": "related", "groups": [[span]]})
         relations[:1000] = [{"id": f"hub{i}", "source": "n00000", "target": f"n{i + 5000:05d}",
-            "type": "knows", "groups": [[span]]} for i in range(1000)]
+            "type": "related", "groups": [[span]]} for i in range(1000)]
         storage.materialize("v", entities, relations)
         storage.publish("n", "v", "j")
         reader = GraphReadSession(storage, corpus, "n", "v")

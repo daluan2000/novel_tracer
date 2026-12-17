@@ -13,7 +13,7 @@ beforeEach(() => {
   vi.mocked(graphApi.events).mockResolvedValue({ items: [], total: 0, offset: 0, limit: 20 })
   vi.mocked(graphApi.requests).mockResolvedValue({ items: [attempt], total: 1, offset: 0, limit: 20 })
   vi.mocked(graphApi.requestBuilds).mockResolvedValue({ items: [], total: 0, offset: 0, limit: 20 })
-  vi.mocked(graphApi.requestDetail).mockResolvedValue({ attempt, request: null, response: null, error: { summary: '请求被拒绝' }, content_origin: 'unavailable', reconstruction_limits: [], decisions: [], can_skip: true, can_undo: false, location: null })
+  vi.mocked(graphApi.requestDetail).mockResolvedValue({ attempt, request: null, response: null, error: { summary: '请求被拒绝' }, content_origin: 'unavailable', decisions: [], can_skip: true, can_undo: false, location: null })
   vi.mocked(graphApi.skipPreview).mockResolvedValue({ graph_version: 'v', unit_count: 1, message: '仅跳过当前批次', items: [{ unit_id: 'extract:1:0', input_hash: 'h', phase: 'extracting' }] })
 })
 

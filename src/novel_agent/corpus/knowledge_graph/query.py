@@ -10,7 +10,7 @@ from functools import cached_property
 from novel_agent.corpus.repository import NovelCorpus
 from novel_agent.corpus.retrieval.models import GraphLocation
 from .models import GraphError
-from .ontology import ENTITY_TYPES, RELATIONS, normalize
+from .ontology import ENTITY_TYPES, normalize
 from .storage import GraphStorage
 
 
@@ -21,7 +21,7 @@ class GraphReadSession:
     novel_id: str
     graph_version: str
 
-    def scope(self, start_section_id=None, end_section_id=None, entity_types=(), relation_types=()):
+    def scope(self, start_section_id=None, end_section_id=None, entity_types=()):
         sections = {s.section_id: i for i, s in enumerate(self.corpus.document.sections)}
         if (start_section_id is not None and start_section_id not in sections
                 or end_section_id is not None and end_section_id not in sections):
@@ -30,8 +30,8 @@ class GraphReadSession:
         end = sections[end_section_id] if end_section_id is not None else len(sections) - 1
         if start > end:
             raise GraphError("invalid_chapter", "起始章节不能晚于结束章节。", 400)
-        if set(entity_types) - ENTITY_TYPES or set(relation_types) - RELATIONS.keys():
-            raise GraphError("invalid_type", "无效的实体或关系类型。", 422)
+        if set(entity_types).difference(ENTITY_TYPES):
+            raise GraphError("invalid_type", "无效的实体类型。", 422)
         return start, end
 
     def meta(self, reason=None):
@@ -138,12 +138,10 @@ class GraphReadSession:
         if not needle or not sections:
             return []
         start, end = min(sections.values()), max(sections.values())
-        relation_types = tuple(kind for kind, (_, _, label) in RELATIONS.items()
-                               if kind in needle or normalize(label).removesuffix("是") in needle)
         with self.storage.connect() as db:
             self._check(db)
             name_matches = self.storage.match_names(self.graph_version, needle)
-            if not name_matches and not relation_types:
+            if not name_matches:
                 return []
             roots = tuple(dict.fromkeys(entity for match in name_matches for entity in match))[:8]
             root_set = set(roots)
@@ -155,7 +153,6 @@ class GraphReadSession:
             adjacency = defaultdict(list)
             edges = {}
             root_filter = json.dumps(roots)
-            relation_filter = json.dumps(relation_types)
             for root in roots:
                 rows = db.execute("""
                     WITH incident AS (
@@ -167,30 +164,18 @@ class GraphReadSession:
                         SELECT 1 FROM graph_evidence_groups g WHERE g.version=r.version AND g.relation_id=r.relation_id
                         AND g.first_section>=? AND g.last_section<=?)
                     ORDER BY CASE WHEN r.source_id IN (SELECT value FROM json_each(?))
-                                     AND r.target_id IN (SELECT value FROM json_each(?)) THEN 0
-                                  WHEN r.relation_type IN (SELECT value FROM json_each(?)) THEN 1 ELSE 2 END,
+                                     AND r.target_id IN (SELECT value FROM json_each(?)) THEN 0 ELSE 1 END,
                              r.relation_id LIMIT 40
                     """, (self.graph_version, root, self.graph_version, root, start, end,
-                          root_filter, root_filter, relation_filter))
+                          root_filter, root_filter))
                 for row in rows:
                     relation = row["relation_id"]
                     other = row["target_id"] if row["source_id"] == root else row["source_id"]
                     priority = 4
                     if other in root_set and root_groups[root] != root_groups[other]:
                         priority = 0
-                    elif row["relation_type"] in relation_types:
-                        priority = 2
                     edges[relation] = min(priority, edges.get(relation, priority))
                     adjacency[other].append((root, relation))
-
-            if not roots:
-                edges = {row[0]: 2 for row in db.execute("""
-                    SELECT r.relation_id FROM graph_relations r WHERE r.version=?
-                    AND r.relation_type IN (SELECT value FROM json_each(?)) AND EXISTS (
-                        SELECT 1 FROM graph_evidence_groups g WHERE g.version=r.version AND g.relation_id=r.relation_id
-                        AND g.first_section>=? AND g.last_section<=?)
-                    ORDER BY r.relation_type, r.relation_id LIMIT 30
-                    """, (self.graph_version, relation_filter, start, end))}
 
             for incoming in adjacency.values():
                 groups = set().union(*(root_groups[root] for root, _ in incoming))
@@ -235,7 +220,7 @@ class GraphReadSession:
             total, groups = self._groups(db, relation_id, start, end, offset, limit)
         return {**self.meta(), "items": groups, "offset": offset, "limit": limit, "total": total}
 
-    def _graph(self, roots, entity_types, relation_types, start, end, deadline, node_limit=20000, edge_limit=50000):
+    def _graph(self, roots, entity_types, start, end, deadline, node_limit=20000, edge_limit=50000):
         # SQLite is the bounded-memory fallback; no full-graph cache is required for correctness.
         with self.storage.connect() as db:
             self._check(db)
@@ -259,17 +244,14 @@ class GraphReadSession:
                 if current in expanded or depth == 0:
                     continue
                 expanded.add(current)
-                clauses = ["r.version=?",
-                           "EXISTS (SELECT 1 FROM graph_evidence_groups g WHERE g.version=r.version AND g.relation_id=r.relation_id AND g.first_section>=? AND g.last_section<=?)"]
-                args = [self.graph_version, start, end]
-                if relation_types:
-                    clauses.append("r.relation_type IN (" + ",".join("?" for _ in relation_types) + ")")
-                    args.extend(relation_types)
                 rows = []
                 for side, index in (("source_id", "graph_sources"), ("target_id", "graph_targets")):
-                    rows.extend(db.execute(f"SELECT r.* FROM graph_relations r INDEXED BY {index} WHERE "
-                        + " AND ".join([*clauses, f"r.{side}=?"]) + " ORDER BY r.relation_id LIMIT ?",
-                        (*args, current, 50001 - checked)).fetchall())
+                    rows.extend(db.execute(f"""
+                        SELECT r.* FROM graph_relations r INDEXED BY {index} WHERE r.version=? AND r.{side}=?
+                        AND EXISTS (SELECT 1 FROM graph_evidence_groups g WHERE g.version=r.version
+                                    AND g.relation_id=r.relation_id AND g.first_section>=? AND g.last_section<=?)
+                        ORDER BY r.relation_id LIMIT ?
+                        """, (self.graph_version, current, start, end, 50001 - checked)).fetchall())
                 rows.sort(key=lambda r: r["relation_id"])
                 for row in rows:
                     checked += 1
@@ -305,11 +287,11 @@ class GraphReadSession:
                 edge.update(evidence_total=total, evidence_groups=groups)
         return {**self.meta(reason), "nodes": list(nodes.values()), "edges": list(edges.values()), "paths": paths}
 
-    def neighbors(self, entity_id, depth=1, entity_types=(), relation_types=(), start_section_id=None, end_section_id=None, node_limit=100, edge_limit=200):
+    def neighbors(self, entity_id, depth=1, entity_types=(), start_section_id=None, end_section_id=None, node_limit=100, edge_limit=200):
         if not 1 <= depth <= 3:
             raise GraphError("invalid_depth", "跳数必须为 1 至 3。", 422)
-        start, end = self.scope(start_section_id, end_section_id, entity_types, relation_types)
-        nodes, edges, adjacency, reason = self._graph([(entity_id, depth)], entity_types, relation_types, start, end,
+        start, end = self.scope(start_section_id, end_section_id, entity_types)
+        nodes, edges, adjacency, reason = self._graph([(entity_id, depth)], entity_types, start, end,
             time.monotonic() + 2, node_limit, edge_limit)
         selected_nodes, selected_edges = {entity_id: nodes[entity_id]}, {}
         queue, visited = deque([(entity_id, 0)]), {entity_id}
@@ -333,12 +315,12 @@ class GraphReadSession:
                     queue.append((other, level + 1))
         return self._result(selected_nodes, selected_edges, [], start, end, reason)
 
-    def paths(self, from_id, to_id, max_hops=3, limit=5, entity_types=(), relation_types=(), start_section_id=None, end_section_id=None):
+    def paths(self, from_id, to_id, max_hops=3, limit=5, entity_types=(), start_section_id=None, end_section_id=None):
         if not 1 <= max_hops <= 3 or not 1 <= limit <= 5:
             raise GraphError("invalid_depth", "路径最多三跳、五条。", 422)
-        start, end = self.scope(start_section_id, end_section_id, entity_types, relation_types)
+        start, end = self.scope(start_section_id, end_section_id, entity_types)
         deadline = time.monotonic() + 2
-        nodes, edges, adjacent, reason = self._graph([(from_id, max_hops), (to_id, 0)], entity_types, relation_types, start, end, deadline)
+        nodes, edges, adjacent, reason = self._graph([(from_id, max_hops), (to_id, 0)], entity_types, start, end, deadline)
         queue, found, shortest, checked = deque([([from_id], [])]), [], None, 0
         while queue:
             node_ids, edge_ids = queue.popleft()

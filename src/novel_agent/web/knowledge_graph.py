@@ -27,7 +27,7 @@ def graph_router(service):
     def reader(novel_id, version):
         return call(lambda: service.reader(novel_id, version))
 
-    def scope(novel_id, start, end, entity_types=None, relation_types=None):
+    def scope(novel_id, start, end, entity_types=None):
         def chapter(value):
             if value is None:
                 return None
@@ -37,8 +37,6 @@ def graph_router(service):
         result = {"start_section_id": chapter(start), "end_section_id": chapter(end)}
         if entity_types is not None:
             result["entity_types"] = entity_types
-        if relation_types is not None:
-            result["relation_types"] = relation_types
         return result
 
     @router.get("/status")
@@ -145,19 +143,17 @@ def graph_router(service):
     def neighbors(novel_id: str, entity_id: str, version: str = Query(min_length=1, max_length=64),
                   depth: int = Query(1, ge=1, le=3),
                   entity_type: Annotated[list[str] | None, Query()] = None,
-                  relation_type: Annotated[list[str] | None, Query()] = None,
                   startChapterId: str | None = None, endChapterId: str | None = None):
         return call(lambda: reader(novel_id, version).neighbors(entity_id, depth,
-            **scope(novel_id, startChapterId, endChapterId, entity_type or [], relation_type or [])))
+            **scope(novel_id, startChapterId, endChapterId, entity_type or [])))
 
     @router.get("/paths")
     def paths(novel_id: str, from_id: str, to_id: str, version: str = Query(min_length=1, max_length=64),
               max_hops: int = Query(3, ge=1, le=3), limit: int = Query(5, ge=1, le=5),
               entity_type: Annotated[list[str] | None, Query()] = None,
-              relation_type: Annotated[list[str] | None, Query()] = None,
               startChapterId: str | None = None, endChapterId: str | None = None):
         return call(lambda: reader(novel_id, version).paths(from_id, to_id, max_hops, limit,
-            **scope(novel_id, startChapterId, endChapterId, entity_type or [], relation_type or [])))
+            **scope(novel_id, startChapterId, endChapterId, entity_type or [])))
 
     @router.get("/relations/{relation_id}/evidence")
     def evidence(novel_id: str, relation_id: str, version: str = Query(min_length=1, max_length=64),

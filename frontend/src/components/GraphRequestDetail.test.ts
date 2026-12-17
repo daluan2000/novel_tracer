@@ -6,8 +6,8 @@ import GraphRequestDetail from './GraphRequestDetail.vue'
 vi.mock('../api', () => ({ graphApi: { requestDetail: vi.fn() } }))
 const detail: Detail = {
   attempt: { attempt_id: 'a', job_id: 'j', graph_version: 'v', unit_id: 'extract:261:0', phase: 'extracting', status: 'failed', unit_status: 'pending', disposition: 'pending', started_at: null, finished_at: null, elapsed_ms: 600, error_code: 'graph_model_content_rejected', http_status: 400, provider_code: 'data_inspection_failed', request_id: 'request-123', error_summary: '请求被拒绝', usage: null, content_origin: 'captured' },
-  request: { model: 'test', messages: [{ role: 'system', content: '系统提示词' }, { role: 'user', content: JSON.stringify({ spans: [{ span_id: 'core', text: '<script>malicious()</script>' }, { span_id: 'before', text: '前文' }] }) }], tools: [] },
-  response: { content: 'model result' }, error: { provider_message: 'Input rejected by provider' }, content_origin: 'captured', reconstruction_limits: [], decisions: [], can_skip: true, can_undo: false, location: null,
+  request: { model: 'test', messages: [{ role: 'system', content: '系统提示词' }, { role: 'user', content: JSON.stringify({ segments: [{ id: 1, text: '<script>malicious()</script>' }] }) }], tools: [] },
+  response: { content: 'model result' }, error: { provider_message: 'Input rejected by provider' }, content_origin: 'captured', decisions: [], can_skip: true, can_undo: false, location: null,
 }
 describe('request detail', () => {
   beforeEach(() => vi.resetAllMocks())
@@ -27,15 +27,15 @@ describe('request detail', () => {
     expect(wrapper.text()).toContain('Input rejected by provider')
     wrapper.unmount()
   })
-  it('clearly labels reconstructed content and ignores old responses', async () => {
+  it('shows verified source without a request snapshot and ignores stale responses', async () => {
     let resolve!: (value: Detail) => void
     vi.mocked(graphApi.requestDetail).mockReturnValueOnce(new Promise(done => { resolve = done }))
-      .mockResolvedValue({ ...detail, content_origin: 'reconstructed', reconstruction_limits: ['当时参数未保存'] })
+      .mockResolvedValue({ ...detail, request: null, content_origin: 'unavailable', core_text: '可核对的原文' })
     const wrapper = mount(GraphRequestDetail, { props: { novelId: 'n', attemptId: 'old', open: true } })
     await wrapper.setProps({ attemptId: 'new' }); await flushPromises()
     resolve({ ...detail, core_text: 'OLD RESPONSE', content_origin: 'captured' }); await flushPromises()
-    expect(wrapper.text()).toContain('依据原文和当前模板还原')
-    expect(wrapper.text()).toContain('当时参数未保存')
+    expect(wrapper.text()).toContain('未保存调用快照')
+    expect(wrapper.text()).toContain('可核对的原文')
     expect(wrapper.text()).not.toContain('OLD RESPONSE')
     wrapper.unmount()
   })

@@ -25,7 +25,7 @@ onBeforeUnmount(() => { sequence++ })
     <div class="stage-log-tools"><label>日志级别<select v-model="level"><option value="">全部级别</option><option value="error">错误</option><option value="warning">警告</option><option value="info">信息</option></select></label><span v-if="page">共 {{ page.total }} 条</span><button class="text-button" :disabled="loading" @click="load">刷新日志</button></div>
     <p v-if="error" role="alert" class="field-error">{{ error }} <button class="text-button" @click="load">重新加载</button></p>
     <p v-if="loading" role="status" class="muted-caption">正在读取阶段日志…</p>
-    <p v-if="page && !page.total && !loading" class="muted-caption">暂无符合条件的阶段日志。未记录阶段的旧日志可在“全部阶段”中查看。</p>
+    <p v-if="page && !page.total && !loading" class="muted-caption">暂无符合条件的阶段日志。</p>
     <ol v-if="page?.items.length" class="stage-log-list" :aria-busy="loading"><li v-for="event in page.items" :key="event.event_id">
       <div class="stage-log-heading"><span class="stage-log-level" :class="event.level">{{ { error: '错误', warning: '警告', info: '信息' }[event.level] || event.level }}</span><strong>{{ event.phase ? phases[event.phase] || event.phase : '阶段未知' }}</strong><time :datetime="event.created_at">{{ new Date(event.created_at).toLocaleString('zh-CN') }}</time></div>
       <p>{{ label(event.code) }}</p><p v-if="event.details.summary && event.details.summary !== label(event.code)">{{ event.details.summary }}</p>

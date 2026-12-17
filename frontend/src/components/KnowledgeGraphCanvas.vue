@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { Core, NodeSingular, StylesheetStyle } from 'cytoscape'
-import type { GraphResult } from '../graphTypes'
+import { graphEntityLabels, type GraphResult } from '../graphTypes'
 import { graphNodeWidth, layoutGraph } from '../graphLayout'
 
-const props = defineProps<{ result: GraphResult; resetKey: string; labels: Record<string, string>; symmetric: string[]; rootId?: string; selectedEdgeId?: string }>()
+const props = defineProps<{ result: GraphResult; resetKey: string; relationLabel: string; rootId?: string; selectedEdgeId?: string }>()
 const emit = defineEmits<{ node: [id: string]; edge: [id: string]; clear: [] }>()
 const host = ref<HTMLElement | null>(null)
 const error = ref('')
@@ -14,27 +14,31 @@ const hoveredEdge = ref<string | null>(null)
 const hoveredNode = ref<string | null>(null)
 const dense = computed(() => props.result.nodes.length > 24 || props.result.edges.length > 32)
 const inspectedEdge = computed(() => props.result.edges.find(edge => edge.id === (hoveredEdge.value || props.selectedEdgeId)))
-const inspectedNode = computed(() => props.result.nodes.find(node => node.id === hoveredNode.value))
+const inspectedNode = computed(() => {
+  const id = hoveredNode.value ?? (inspectedEdge.value ? undefined : props.rootId)
+  return props.result.nodes.find(node => node.id === id)
+})
 const nodeName = (id: string) => props.result.nodes.find(node => node.id === id)?.name || id
 const relationText = computed(() => {
   const edge = inspectedEdge.value
   if (!edge) return ''
-  return `${props.labels[edge.type] || edge.type} · ${edge.evidence_total} 组原文依据`
+  return `${props.relationLabel} · ${edge.evidence_total} 组原文依据`
 })
 let cy: Core | undefined
 let disposed = false
 let lastKey = ''
 let observer: ResizeObserver | undefined
 let viewport = { width: 0, height: 0 }
-const types: Record<string, { label: string; color: string; background: string }> = {
-  person: { label: '人物', color: '#5476a5', background: '#eef3fa' },
-  place: { label: '地点', color: '#4e8877', background: '#edf6f1' },
-  organization: { label: '组织', color: '#a38250', background: '#faf4e9' },
-  item: { label: '物品', color: '#9275a6', background: '#f5f0f9' },
-  skill: { label: '功法', color: '#b57360', background: '#fbf0eb' },
-  concept: { label: '专有概念', color: '#73828a', background: '#f0f3f4' },
+const otherStyle = { color: '#73828a', background: '#f0f3f4' }
+const types: Record<string, typeof otherStyle> = {
+  person: { color: '#5476a5', background: '#eef3fa' },
+  place: { color: '#4e8877', background: '#edf6f1' },
+  organization: { color: '#a38250', background: '#faf4e9' },
+  item: { color: '#9275a6', background: '#f5f0f9' },
+  other: otherStyle,
 }
-const legend = computed(() => [...new Set(props.result.nodes.map(node => node.type))].map(type => types[type] || { label: type, color: '#73828a' }))
+const legend = computed(() => [...new Set(props.result.nodes.map(node => node.type))])
+const hasAliases = computed(() => props.result.nodes.some(node => node.aliases.length))
 function fit() {
   if (!cy || !cy.nodes().length) return
   cy.fit(undefined, cy.width() < 500 ? 24 : 48)
@@ -107,13 +111,15 @@ function update(reset = false) {
   cy.elements().remove()
   cy.add([
     ...props.result.nodes.map(n => {
-      const type = types[n.type] || types.concept!
+      const type = types[n.type] || otherStyle
+      const classes = []
+      if (n.id === props.rootId) classes.push('root')
+      if (n.aliases.length) classes.push('has-aliases')
       return { group: 'nodes' as const, data: { id: n.id, label: n.name, color: type.color, background: type.background, width: graphNodeWidth(n.name) },
-        classes: n.id === props.rootId ? 'root' : '', position: positions.get(n.id) || { x: 0, y: 0 } }
+        classes, position: positions.get(n.id) || { x: 0, y: 0 } }
     }),
     ...props.result.edges.map(e => ({ group: 'edges' as const, data: { id: e.id, source: e.source, target: e.target,
-      label: `${props.labels[e.type] || e.type}`,
-      arrow: props.symmetric.includes(e.type) ? 'none' : 'triangle' } })),
+      label: props.relationLabel } })),
   ])
   cy.endBatch()
   if (reset || lastKey !== key) arrange()
@@ -131,14 +137,15 @@ onMounted(async () => {
         'font-size': 20, 'font-weight': 500, 'text-valign': 'center', 'text-halign': 'center', 'text-wrap': 'ellipsis', 'text-max-width': (node: NodeSingular) => `${Math.min(136, node.data('width') - 12)}px`,
         width: 'data(width)', height: 48, 'overlay-opacity': 0 } },
       { selector: 'node.root', style: { 'border-width': 2.5, 'underlay-color': 'data(color)', 'underlay-opacity': 0.1, 'underlay-padding': 7, 'underlay-shape': 'round-rectangle', 'font-weight': 700 } },
-      { selector: 'edge', style: { label: 'data(label)', 'line-color': '#b6c2cc', 'target-arrow-color': '#96a6b4', 'target-arrow-shape': edge => edge.data('arrow'),
-        'curve-style': 'bezier', 'control-point-step-size': 42, 'arrow-scale': 0.85, width: 1.3, color: '#3d5260', 'font-size': 14,
+      { selector: 'node.has-aliases', style: { 'border-style': 'dashed' } },
+      { selector: 'edge', style: { label: 'data(label)', 'line-color': '#b6c2cc',
+        'curve-style': 'bezier', 'control-point-step-size': 42, width: 1.3, color: '#3d5260', 'font-size': 14,
         'font-family': '"Noto Sans SC", system-ui, sans-serif', 'text-wrap': 'wrap', 'text-background-color': '#ffffff',
         'text-background-opacity': 1, 'text-background-padding': '5px', 'text-background-shape': 'roundrectangle',
         'text-border-width': 1, 'text-border-color': '#e5e9ec', 'text-border-opacity': 1, 'text-rotation': 'none', 'text-margin-y': -8, 'overlay-opacity': 0, 'text-events': 'yes' } },
       { selector: 'edge.hide-label', style: { 'text-opacity': 0 } },
       { selector: '.faded', style: { opacity: 0.12 } },
-      { selector: 'edge.active, edge.hovered', style: { width: 2.5, 'line-color': '#39715b', 'target-arrow-color': '#39715b', color: '#214c39', 'text-border-color': '#bfd1c6', 'text-opacity': 1, 'font-size': 16, 'text-margin-y': -14, opacity: 1, 'z-index': 100, 'z-index-compare': 'manual' } },
+      { selector: 'edge.active, edge.hovered', style: { width: 2.5, 'line-color': '#39715b', color: '#214c39', 'text-border-color': '#bfd1c6', 'text-opacity': 1, 'font-size': 16, 'text-margin-y': -14, opacity: 1, 'z-index': 100, 'z-index-compare': 'manual' } },
       { selector: 'node:selected', style: { 'border-width': 3 } },
     ]
     cy = cytoscape({ container: host.value, style, minZoom: 0.15, maxZoom: 3, wheelSensitivity: 0.2 })
@@ -177,7 +184,7 @@ onMounted(async () => {
     }
   } catch { error.value = '关系图加载失败，请使用关系检查器中的列表。' }
 })
-watch(() => [props.result, props.resetKey, props.rootId, props.labels, props.symmetric], () => update())
+watch(() => [props.result, props.resetKey, props.rootId, props.relationLabel], () => update())
 watch(() => props.selectedEdgeId, selectEdge)
 watch(showAllLabels, enabled => {
   if (enabled && cy && cy.zoom() < 0.85) originalSize()
@@ -198,14 +205,14 @@ onBeforeUnmount(() => { disposed = true; observer?.disconnect(); cy?.destroy() }
     <p v-if="error" class="graph-canvas-error" role="alert">{{ error }}</p>
     <div ref="host" class="graph-canvas" aria-label="实体关系图；Ctrl 加滚轮缩放，完整内容亦可在关系检查器中查看" @wheel.capture="handleWheel"></div>
     <div class="graph-canvas-footer">
-      <div class="graph-legend"><span v-for="type in legend" :key="type.label"><i :style="{ background: type.color }"></i>{{ type.label }}</span><span v-if="rootId" class="graph-root-hint">光晕标记查询实体</span></div>
+      <div class="graph-legend"><span v-for="type in legend" :key="type"><i :style="{ background: (types[type] || otherStyle).color }"></i>{{ graphEntityLabels[type] || type }}</span><span v-if="rootId" class="graph-root-hint">光晕标记查询实体</span><span v-if="hasAliases">虚线框标记有别名的实体</span></div>
       <div class="graph-zoom-controls">
         <button type="button" aria-label="缩小关系图" @click="changeZoom(1 / 1.2)">−</button><output aria-label="当前缩放">{{ zoom }}%</output><button type="button" aria-label="放大关系图" @click="changeZoom(1.2)">+</button><button type="button" class="graph-fit-button" @click="originalSize">原大查看</button><button type="button" class="graph-fit-button" @click="fit">适应画布</button>
       </div>
     </div>
     <div class="graph-inspector" aria-live="polite">
-      <template v-if="inspectedNode"><strong>{{ inspectedNode.name }}</strong><span>{{ types[inspectedNode.type]?.label || inspectedNode.type }}<template v-if="inspectedNode.aliases.length"> · 又名 {{ inspectedNode.aliases.join('、') }}</template></span></template>
-      <template v-else-if="inspectedEdge"><strong>{{ nodeName(inspectedEdge.source) }} {{ symmetric.includes(inspectedEdge.type) ? '↔' : '→' }} {{ nodeName(inspectedEdge.target) }}</strong><span>{{ relationText }}</span></template>
+      <template v-if="inspectedNode"><strong>{{ inspectedNode.name }}</strong><span>{{ graphEntityLabels[inspectedNode.type] || inspectedNode.type }}<template v-if="inspectedNode.aliases.length"> · 又名 {{ inspectedNode.aliases.join('、') }}</template></span></template>
+      <template v-else-if="inspectedEdge"><strong>{{ nodeName(inspectedEdge.source) }} ↔ {{ nodeName(inspectedEdge.target) }}</strong><span>{{ relationText }}</span></template>
       <span v-else>{{ dense ? '关系较多，悬停或点选连线可清楚查看关系文字；也可切换为全部显示。' : '悬停查看完整名称与关系，点击连线查看原文证据。' }}</span>
     </div>
     <p class="graph-canvas-help">拖动画布平移 · 拖动节点调整位置 · Ctrl + 滚轮缩放 · 原大查看可按实际字号阅读</p>

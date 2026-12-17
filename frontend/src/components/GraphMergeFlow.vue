@@ -1,8 +1,7 @@
 <script setup lang="ts">
-import type { GraphMergePreview, GraphNode } from '../graphTypes'
+import { graphEntityLabels as types, type GraphMergePreview, type GraphNode } from '../graphTypes'
 defineProps<{ selected: GraphNode[]; choices: GraphNode[]; query: string; canonicalName: string; preview: GraphMergePreview | null; step: number; blocked: boolean; busy: boolean; valid: boolean; replacing: boolean }>()
 const emit = defineEmits<{ 'update:query': [value: string]; 'update:canonicalName': [value: string]; 'update:step': [value: number]; choose: [node: GraphNode]; remove: [node: GraphNode]; preview: []; merge: []; cancel: [] }>()
-const types: Record<string, string> = { person: '人物', place: '地点', organization: '组织', item: '物品', skill: '功法', concept: '专有概念' }
 </script>
 <template>
   <section class="graph-merge-form" aria-label="合并实体表单">

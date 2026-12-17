@@ -6,7 +6,7 @@ function hub(count: number): GraphResult {
   const nodes = Array.from({ length: count }, (_, index) => ({ id: String(index), name: index ? `人物${index}` : '祥子', type: 'person', aliases: [] }))
   return {
     graph_version: 'v1', truncated: false, truncation_reason: null, search_complete: true, paths: [], nodes,
-    edges: nodes.slice(1).map(node => ({ id: `e${node.id}`, source: '0', target: node.id, type: 'knows', evidence_total: 1, evidence_groups: [] })),
+    edges: nodes.slice(1).map(node => ({ id: `e${node.id}`, source: '0', target: node.id, type: 'related', evidence_total: 1, evidence_groups: [] })),
   }
 }
 

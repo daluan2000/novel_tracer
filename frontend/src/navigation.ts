@@ -9,10 +9,11 @@ export const graphSections: Array<{ id: GraphSection; label: string; hint: strin
 ]
 export function parseRoute(hash: string): WorkspaceRoute {
   const [page, section] = hash.replace(/^#\/?/, '').split('/')
-  return {
-    page: ['library', 'agent', 'structure', 'search', 'graph', 'settings'].includes(page || '') ? page as PageId : 'agent',
-    graphSection: graphSections.some(item => item.id === section) ? section as GraphSection : 'explore',
+  if (page === 'graph' && graphSections.some(item => item.id === section)) {
+    return { page, graphSection: section as GraphSection }
   }
+  const normalPage = ['library', 'agent', 'structure', 'search', 'settings'].includes(page || '') ? page as PageId : 'agent'
+  return { page: normalPage, graphSection: 'explore' }
 }
 export function routeHash(route: WorkspaceRoute) {
   return route.page === 'graph' ? `#/graph/${route.graphSection}` : `#/${route.page}`
