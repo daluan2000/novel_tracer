@@ -6,7 +6,7 @@ import unicodedata
 
 ENTITY_TYPES = ("person", "place", "organization", "item", "other")
 RELATION_TYPE = "related"
-RULE_VERSION = "retrieval-v2"
+RULE_VERSION = "retrieval-v3"
 PARSER_VERSION = "1"
 
 

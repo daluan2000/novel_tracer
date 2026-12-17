@@ -156,9 +156,11 @@ def _alias_roots(entities):
     claims = defaultdict(list)
     for key, entity in entities.items():
         for alias in entity["aliases"]:
-            claims[(key[0], alias)].append(key)
-    owners = {key: names[0] for key, names in claims.items() if key in entities and len(names) == 1}
-    disputed = {key: names for key, names in claims.items() if key in entities and len(names) > 1}
+            alias_key = (key[0], alias)
+            if alias_key in entities:
+                claims[alias_key].append(key)
+    owners = {key: names[0] for key, names in claims.items() if len(names) == 1}
+    disputed = {key: names for key, names in claims.items() if len(names) > 1}
     roots = _follow_alias_owners(entities, owners)
     while disputed:
         resolved = {}
@@ -172,7 +174,36 @@ def _alias_roots(entities):
         owners.update({key: root for key, root in resolved.items() if roots[key] != root})
         disputed = {key: names for key, names in disputed.items() if key not in resolved}
         roots = _follow_alias_owners(entities, owners)
-    return roots
+    return _merge_reciprocal_aliases(entities, claims, roots)
+
+
+def _merge_reciprocal_aliases(entities, claims, roots):
+    while True:
+        # Claims from different members can become reciprocal after their groups merge.
+        pairs = {(roots[alias], roots[owner]) for alias, owners in claims.items()
+                 for owner in owners if roots[alias] != roots[owner]}
+        neighbors = defaultdict(list)
+        for alias, owner in pairs:
+            if (owner, alias) in pairs:
+                neighbors[alias].append(owner)
+        if not neighbors:
+            return roots
+
+        representatives = {}
+        unvisited = set(neighbors)
+        while unvisited:
+            start = unvisited.pop()
+            members = [start]
+            pending = [start]
+            while pending:
+                for neighbor in neighbors[pending.pop()]:
+                    if neighbor in unvisited:
+                        unvisited.remove(neighbor)
+                        members.append(neighbor)
+                        pending.append(neighbor)
+            root = min(members, key=lambda name: (entities[name]["name_start"], name))
+            representatives.update(dict.fromkeys(members, root))
+        roots = {key: representatives.get(root, root) for key, root in roots.items()}
 
 
 def _follow_alias_owners(entities, owners):

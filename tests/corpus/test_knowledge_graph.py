@@ -253,6 +253,78 @@ def test_alias_chain_coalesces_nodes_and_keeps_cross_type_edges_and_evidence(tmp
     }
 
 
+def test_graph_build_merges_reciprocal_aliases_with_disputed_ownership(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.delenv("EMBEDDING_MODEL", raising=False)
+    chapters = [
+        ("柳青又叫青翁、陆乔和归舟。柳青拜顾川为师。",
+         {"柳青": ["青翁", "陆乔", "归舟"], "青翁": ["柳青"], "顾川": []},
+         [("柳青", "顾川", "柳青拜顾川为师")]),
+        ("陆掌柜就是陆乔，也是柳青。陆乔又叫陆先生和乔伯。陆先生也叫陆乔、乔伯和鹤客。陆先生向顾川学艺。",
+         {"陆掌柜": ["陆乔", "柳青"], "陆乔": ["陆掌柜", "陆先生", "乔伯"],
+          "陆先生": ["陆乔", "乔伯", "鹤客"], "顾川": []},
+         [("陆先生", "顾川", "陆先生向顾川学艺"), ("陆乔", "陆先生", "陆乔又叫陆先生")]),
+        ("乔伯又叫陆先生。归舟就是陆乔，也叫鹤客。沈石也被人叫作陆先生和归舟。鹤客站在城外。",
+         {"乔伯": ["陆先生"], "归舟": ["陆乔", "鹤客"], "沈石": ["陆先生", "归舟"], "鹤客": []},
+         []),
+        ("这座城名叫陆乔。", {}, []),
+    ]
+    headings = ("第一章 拜师", "第二章 学艺", "第三章 城外", "第四章 城名")
+    filler = "山路悠长，风吹过树梢。" * 35
+    text = "\n\n".join(f"{heading}\n\n{body}\n\n{filler}"
+                       for heading, (body, _, _) in zip(headings, chapters, strict=True))
+
+    def extract(payload):
+        def locate(quote):
+            return next(s["id"] for s in payload["segments"] if quote in s["text"])
+
+        window_text = "".join(s["text"] for s in payload["segments"])
+        body, people, relations = next(c for c in chapters if c[0] in window_text)
+        entities = [
+            {"id": name, "name": name, "type": "person", "segment": locate(name),
+             "aliases": [{"name": alias, "segment": locate(alias)} for alias in aliases]}
+            for name, aliases in people.items()
+        ]
+        if body == chapters[-1][0]:
+            entities.append({"id": "城", "name": "陆乔", "type": "place", "segment": locate("陆乔")})
+        return {"entities": entities, "relations": [
+            {"source": source, "target": target, "segment": locate(quote)}
+            for source, target, quote in relations
+        ]}
+
+    def with_structured_output(_schema, **_kwargs):
+        return SimpleNamespace(invoke=lambda messages: extract(json.loads(messages[1].content)))
+
+    model = SimpleNamespace(with_structured_output=with_structured_output)
+    with TestClient(create_app(data_root=tmp_path, graph_model_factory=lambda: model)) as client:
+        novel_id = upload(client, text)
+        assert client.post(f"/api/novels/{novel_id}/graph/builds", json={"mode": "start"}).status_code == 202
+        status = wait_job(client, novel_id)
+        assert status["counts"] == {"entity_count": 5, "relation_count": 1}
+        reader = client.app.state.knowledge_graph.capture(novel_id)
+        person = reader.search("柳青")["items"][0]
+        for alias in ("青翁", "陆乔", "陆掌柜", "陆先生", "乔伯", "归舟"):
+            matches = reader.search(alias, entity_type="person")["items"]
+            expected = {"柳青", "沈石"} if alias in {"陆先生", "归舟"} else {"柳青"}
+            assert {match["name"] for match in matches} == expected
+            assert next(match for match in matches if match["name"] == "柳青")["id"] == person["id"]
+        assert {match["name"] for match in reader.search("鹤客")["items"]} == {"柳青", "鹤客"}
+        assert reader.search("陆乔", entity_type="place")["total"] == 1
+        teacher = reader.search("顾川")["items"][0]
+        edge, = reader.paths(person["id"], teacher["id"])["edges"]
+        evidence = reader.evidence(edge["id"])["items"]
+        assert len(evidence) == 2
+        assert any("柳青拜顾川为师" in group["spans"][0]["quote"] for group in evidence)
+        assert any("陆先生向顾川学艺" in group["spans"][0]["quote"] for group in evidence)
+
+        corpus = client.app.state.novels.get(novel_id).corpus
+        batches = [validate_batch(corpus, window, IndexBatch.model_validate(extract(window.payload(corpus))))
+                   for window in reversed(windows(corpus))]
+        nodes, _ = assemble(batches)
+        assert {node["name"] for node in nodes if node["type"] == "person"} == {"柳青", "沈石", "鹤客", "顾川"}
+        assert next(node for node in nodes if node["name"] == "柳青")["id"] == person["id"]
+
+
 def test_validation_keeps_grounded_aliases_and_rejects_bad_locations(tmp_path):
     path = tmp_path / "book.txt"
     path.write_text(TEXT, encoding="utf-8")
