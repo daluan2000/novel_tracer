@@ -16,11 +16,9 @@ from novel_agent.corpus.knowledge_graph.storage import JOURNAL_SCHEMA, RECOVERY_
 from fastapi.testclient import TestClient
 
 from novel_agent.corpus.knowledge_graph.concurrency import BuildStopped, parallel_map
-from novel_agent.corpus.knowledge_graph.models import ResolutionDecision
-from novel_agent.corpus.knowledge_graph.resolution import resolve
 from novel_agent.corpus.knowledge_graph.service import rate_limit_delay
 from novel_agent.corpus.knowledge_graph.storage import GraphStorage, SCHEMA, PHASE_SCHEMA, REVISION_SCHEMA, now
-from novel_agent.runtime.config import (graph_extraction_concurrency, graph_resolution_concurrency,
+from novel_agent.runtime.config import (graph_extraction_concurrency,
                                        graph_rate_limit_retries)
 from novel_agent.web.app import create_app
 from test_knowledge_graph import upload, wait_job
@@ -28,7 +26,6 @@ from test_knowledge_graph import upload, wait_job
 
 @pytest.mark.parametrize("function,key,default,low,high", [
     (graph_extraction_concurrency, "NOVEL_AGENT_GRAPH_EXTRACTION_CONCURRENCY", 4, 1, 16),
-    (graph_resolution_concurrency, "NOVEL_AGENT_GRAPH_RESOLUTION_CONCURRENCY", 4, 1, 16),
     (graph_rate_limit_retries, "NOVEL_AGENT_GRAPH_RATE_LIMIT_RETRIES", 3, 0, 5),
 ])
 def test_concurrency_config(monkeypatch, function, key, default, low, high):
@@ -85,68 +82,6 @@ def test_parallel_map_drains_successes_and_keeps_fatal_error():
         with pytest.raises(ValueError, match="fatal"):
             future.result(timeout=3)
     assert saved.is_set() and sorted(calls) == [0, 1]
-
-
-def entity(name, position, *, kind="person", description=""):
-    mention = {"start_char": position, "end_char": position + len(name), "quote": name,
-               "section_id": "s", "section_order": 0}
-    return {"local_id": f"{name}:{position}", "name": name, "type": kind,
-            "description": description, "mentions": [mention], "contexts": [mention]}
-
-
-def resolution_fixture():
-    values = [entity("张三", 0), entity("李四", 10), entity("Ａ", 20), entity("a", 30),
-              entity("师父", 40), entity("师父", 50), entity("师父", 40),
-              entity("张三", 100, description="同名异人"), entity("张三", 200),
-              entity("李四", 110), entity("乙", 120), entity("张三", 130, kind="place")]
-    batches = [{"unit_id": f"u{i:03d}", "entities": [value], "relations": [], "identity_links": []}
-               for i, value in enumerate(values)]
-    left, right = copy.deepcopy(values[9]), copy.deepcopy(values[10])
-    batches.append({"unit_id": "z", "entities": [left, right], "relations": [
-        {"source": left["local_id"], "target": right["local_id"], "type": "knows",
-         "polarity": "affirmed", "statement_mode": "narration", "evidence": left["mentions"]}],
-        "identity_links": [{"source": left["local_id"], "target": right["local_id"],
-                            "evidence": [{**left["mentions"][0], "quote": "李四又名乙。"}]}]})
-    return batches
-
-
-def test_parallel_resolution_matches_serial_payloads_checkpoints_and_replay():
-    def run(workers, prior=None):
-        saved, payloads, lock = copy.deepcopy(prior or {}), {}, threading.Lock()
-
-        def invoke(uid, schema, prompt, payload):
-            assert prior is None, "checkpoint replay must not call a model"
-            with lock:
-                payloads[uid] = (prompt, copy.deepcopy(payload))
-            refs = payload["identity_excerpts"] or payload["entity"]["excerpts"]
-            if payload["entity"].get("description") == "同名异人":
-                return ResolutionDecision(decision="new", supporting_mentions=[refs[0]["mention_id"]])
-            if len(payload["candidates"]) > 1:
-                return ResolutionDecision(decision="ambiguous")
-            return ResolutionDecision(decision="merge", candidate_id=payload["candidates"][0]["candidate_id"],
-                                      supporting_mentions=[refs[0]["mention_id"], payload["candidates"][0]["excerpts"][0]["mention_id"]])
-
-        def checkpoint(uid, fingerprint, result=None, sequence=0):
-            with lock:
-                if result is not None:
-                    saved[uid] = (fingerprint, result, sequence)
-                elif uid in saved:
-                    assert saved[uid][0] == fingerprint
-                    return saved[uid][1]
-
-        result = resolve(resolution_fixture(), "v", invoke, checkpoint, lambda *_: None, concurrency=workers)
-        return result, saved, payloads
-
-    serial, saved, payloads = run(1)
-    parallel, parallel_saved, parallel_payloads = run(4)
-    assert parallel == serial
-    assert parallel_saved == saved and parallel_payloads == payloads
-    assert run(4, saved)[0] == serial
-    assert run(1, parallel_saved)[0] == serial
-    people = [e for e in serial[0] if e["name"] == "张三" and e["type"] == "person"]
-    assert len(people) == 3  # Explicit homonym plus an unresolved multi-candidate occurrence.
-    assert len([e for e in serial[0] if e["name"] == "师父"]) == 2
-    assert not serial[1]  # The late alias merge removes the former self edge.
 
 
 class FunctionModel:
@@ -280,16 +215,16 @@ def test_out_of_order_extraction_is_collected_in_source_order(tmp_path, monkeypa
     monkeypatch.setenv("NOVEL_AGENT_GRAPH_EXTRACTION_CONCURRENCY", "4")
     barrier, lock = threading.Barrier(4), threading.Lock()
     seen, captured, completed = [], [], []
-    original = module.build_catalog
+    original = module.assemble
 
     def capture(batches, *args, **kwargs):
-        captured.extend(batch["unit_id"] for batch in batches)
+        captured.extend(batch["entities"]["e"]["name"] for batch in batches)
         return original(batches, *args, **kwargs)
 
-    monkeypatch.setattr(module, "build_catalog", capture)
+    monkeypatch.setattr(module, "assemble", capture)
 
     def request(schema, payload):
-        core = payload["spans"][0]["text"]
+        core = payload["segments"][0]["text"]
         with lock:
             seen.append(core)
             index = len(seen)
@@ -298,7 +233,7 @@ def test_out_of_order_extraction_is_collected_in_source_order(tmp_path, monkeypa
             time.sleep(0.06 if core == first_core[0] else 0.001)
         with lock:
             completed.append(core)
-        return {}
+        return {"entities": [{"id": "e", "name": core[:5], "type": "person", "segment": 1}]}
 
     first_core = []
     app = create_app(data_root=tmp_path, graph_model_factory=lambda: FunctionModel(request))
@@ -306,10 +241,10 @@ def test_out_of_order_extraction_is_collected_in_source_order(tmp_path, monkeypa
         novel = upload(client, "".join(f"{i:05d}张三走过山路。\n" for i in range(2500)))
         corpus = app.state.knowledge_graph.novels.get(novel).corpus
         expected = windows(corpus)
-        first_core.append(expected[0].payload(corpus)["spans"][0]["text"])
+        first_core.append(expected[0].payload(corpus)["segments"][0]["text"])
         client.post(f"/api/novels/{novel}/graph/builds", json={"mode": "start"})
         wait_job(client, novel)
-        assert captured == [window.unit_id for window in expected]
+        assert captured == [window.payload(corpus)["segments"][0]["text"][:5] for window in expected]
         assert completed[0] != first_core[0]
 
 
@@ -407,25 +342,3 @@ def test_timeout_and_rate_limit_retry_budgets_do_not_multiply(tmp_path, monkeypa
         status = wait_job(client, novel)
         assert len(calls) == 4
         assert status["job"]["usage"]["failed_request_count"] == 3
-
-
-def test_schema_one_migrates_preserving_published_version_and_missing_times(tmp_path):
-    folder = tmp_path / "knowledge_graph"
-    folder.mkdir()
-    with sqlite3.connect(folder / "graph.sqlite3") as db:
-        db.executescript(SCHEMA.replace(JOURNAL_SCHEMA, "").replace(RECOVERY_SCHEMA, "").replace(PHASE_SCHEMA + ";\n", "").replace(REVISION_SCHEMA, "").replace("user_version=7", "user_version=1"))
-        db.execute("INSERT INTO graph_versions(version,novel_id,state,fingerprint,source_identity,model_identity,created_at) VALUES('v','n','published','f','{}','{}',?)", (now(),))
-        db.execute("INSERT INTO graph_novels VALUES('n','v')")
-        db.execute("INSERT INTO graph_jobs(job_id,novel_id,version,status,created_at,updated_at) VALUES('j','n','v','completed',?,?)", (now(), now()))
-    storage = GraphStorage(tmp_path)
-    storage.open()
-    try:
-        assert storage.active("n") == "v"
-        assert storage.phase_times("j") == {}
-        storage.add_phase_time("j", "extracting", 2)
-        storage.add_phase_time("j", "extracting", 3)
-        assert storage.phase_times("j") == {"extracting": 5}
-        with storage.connect() as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 7
-    finally:
-        storage.close()

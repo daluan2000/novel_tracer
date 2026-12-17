@@ -1,19 +1,16 @@
 from __future__ import annotations
 
 import copy
-import sqlite3
 import uuid
-from types import SimpleNamespace
 
 import pytest
 
-from novel_agent.corpus.knowledge_graph.storage import JOURNAL_SCHEMA, RECOVERY_SCHEMA
 from pydantic import ValidationError
 from fastapi.testclient import TestClient
 
 from novel_agent.corpus.knowledge_graph.models import GraphError, MergeEntitiesRequest
-from novel_agent.corpus.knowledge_graph.revisions import GraphRevisions, load_snapshot, merge_snapshot
-from novel_agent.corpus.knowledge_graph.storage import GraphStorage, REVISION_SCHEMA, SCHEMA, encode, now
+from novel_agent.corpus.knowledge_graph.revisions import GraphRevisions, load_snapshot, merge_entities_snapshot
+from novel_agent.corpus.knowledge_graph.storage import GraphStorage, encode, now
 from novel_agent.web.app import create_app
 from test_knowledge_graph import ScriptModel, upload, wait_job
 
@@ -29,8 +26,7 @@ def seed(storage, *, variant=None, identity=IDENTITY, apply=False, novel="n"):
     version, job = uuid.uuid4().hex, uuid.uuid4().hex
     revisions = GraphRevisions(storage)
     entities = {name: {"id": version + name, "name": name, "type": "item" if name == "剑" else "person",
-                       "aliases": [name + "别名"], "description": name + "简介",
-                       "name_forms": [{"name": name, "kind": "proper_name"}], "identity_evidence": [],
+                       "aliases": [name + "别名"],
                        "mentions": [span(name, position)]}
                 for name, position in (("甲", 0), ("乙", 10), ("丙", 20), ("丁", 30), ("剑", 40))}
     entities["甲"]["mentions"].append(span("甲", 2))
@@ -43,35 +39,17 @@ def seed(storage, *, variant=None, identity=IDENTITY, apply=False, novel="n"):
         del entities["丙"]
     edges = []
     if variant != "outsider":
-        for index, (left, right, kind, polarity) in enumerate([
-            ("甲", "丙", "knows", "affirmed"), ("乙", "丙", "knows", "affirmed"),
-            ("甲", "乙", "disciple_of", "affirmed"), ("甲", "丙", "knows", "denied"),
-            ("丙", "甲", "disciple_of", "affirmed")]):
-            edges.append({"id": version + str(index), "source": entities[left]["id"], "target": entities[right]["id"],
-                          "type": kind, "polarity": polarity, "statement_mode": "narration", "groups": [[span("证据", 100 + index * 10)]]})
-    inventory, bindings = {}, []
-    for entity in entities.values():
-        for mention in entity["mentions"]:
-            mid = str(mention["start_char"])
-            inventory[mid] = {"surface": mention["quote"], "type": entity["type"], "anchor": mention, "contexts": [mention]}
-            bindings.append({"mention_id": mid, "entity_id": entity["id"], "status": "resolved",
-                             "reason": "catalog_name", "candidate_ids": [entity["id"]], "supporting_mentions": []})
-    inventory["pending"] = {"surface": "公子", "type": "person", "anchor": span("公子", 50), "contexts": [span("公子", 50)]}
-    bindings.append({"mention_id": "pending", "entity_id": None, "status": "pending", "reason": "competing_identities",
-                     "candidate_ids": [entities["甲"]["id"], entities["乙"]["id"]], "supporting_mentions": []})
-    facts = [{"candidate_id": str(i), "source_id": e["source"], "target_id": e["target"], "status": "resolved",
-              "evidence": e["groups"]} for i, e in enumerate(edges)]
-    bundle = {"entities": {e["id"]: e for e in entities.values()}, "relations": edges,
-              "bindings": [{**inventory[b["mention_id"]], **b} for b in bindings], "facts": facts}
+        for index, (left, right) in enumerate([("甲", "丙"), ("乙", "丙"), ("甲", "乙"), ("乙", "剑")]):
+            source, target = sorted((entities[left]["id"], entities[right]["id"]))
+            edges.append({"id": version + str(index), "source": source, "target": target,
+                          "type": "related", "groups": [[span("证据", 100 + index * 10)]]})
+    bundle = {"entities": {e["id"]: e for e in entities.values()}, "relations": edges}
     if variant == "satisfied":
-        merge_snapshot(bundle, entities["甲"]["id"], entities["乙"]["id"], version)
+        merge_entities_snapshot(bundle, [entities["甲"]["id"], entities["乙"]["id"]], entities["乙"]["id"], version, "乙")
     with storage.connect() as db:
         db.execute("INSERT INTO graph_versions VALUES(?,?,'staging','f',?,'{}',?,NULL,'{}')", (version, novel, encode(identity), now()))
         db.execute("INSERT INTO graph_jobs(job_id,novel_id,version,status,created_at,updated_at) VALUES(?,?,?,'building',?,?)", (job, novel, version, now(), now()))
         revisions.capture_build(db, novel, version)
-    mentions = {b["mention_id"]: b for b in bundle["bindings"]}
-    storage.save_identity(version, SimpleNamespace(inventory=SimpleNamespace(mentions=mentions),
-                          bindings=bundle["bindings"], facts=bundle["facts"], decisions=[]))
     storage.materialize(version, list(bundle["entities"].values()), bundle["relations"])
     if apply:
         revisions.apply_to_build(version, identity)
@@ -96,7 +74,8 @@ def snapshot(storage, version):
 
 
 def merge_body(version, entities, source="甲", target="乙", **extra):
-    return MergeEntitiesRequest(version=version, source_id=entities[source]["id"], target_id=entities[target]["id"], **extra)
+    return MergeEntitiesRequest(version=version, entity_ids=[entities[source]["id"], entities[target]["id"]],
+                                canonical_name=target, **extra)
 
 
 def test_merge_updates_all_references_evidence_and_keeps_original_snapshot(graph):
@@ -104,7 +83,7 @@ def test_merge_updates_all_references_evidence_and_keeps_original_snapshot(graph
     original = snapshot(storage, version)
     body = merge_body(version, entities)
     preview = revisions.merge("n", body, IDENTITY, preview=True)
-    assert preview["relation_count_before"] == 5 and preview["relation_count_after"] == 3
+    assert preview["relation_count_before"] == 4 and preview["relation_count_after"] == 2
     assert preview["self_relations_removed"] == 1
     assert preview["target"]["mention_count_before"] == 1
     assert storage.active("n") == version and revisions.history("n", IDENTITY)["total"] == 1
@@ -112,13 +91,7 @@ def test_merge_updates_all_references_evidence_and_keeps_original_snapshot(graph
     merged = snapshot(storage, result["graph_version"])
     target = merged["entities"][entities["乙"]["id"]]
     assert len(target["mentions"]) == 3 and "甲" in target["aliases"]
-    assert target["description"] == "乙简介"
-    pending = next(b for b in merged["bindings"] if b["mention_id"] == "pending")
-    assert pending["entity_id"] is None and pending["status"] == "pending"
-    assert pending["candidate_ids"] == [entities["乙"]["id"]]
-    assert next(f for f in merged["facts"] if f["candidate_id"] == "2")["status"] == "filtered"
-    assert sorted(len(e["groups"]) for e in merged["relations"]) == [1, 1, 2]
-    assert {e["polarity"] for e in merged["relations"]} == {"affirmed", "denied"}
+    assert sorted(len(e["groups"]) for e in merged["relations"]) == [1, 2]
     assert snapshot(storage, version) == original
     with storage.connect() as db:
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
@@ -159,14 +132,14 @@ def test_batch_merge_with_entered_name_is_one_reversible_revision(graph):
     assert [e["name"] for e in preview["entities"]] == ["甲", "乙", "丁"]
     assert preview["target"]["name"] == "人工确定的名称"
     assert preview["target"]["mention_count"] == 4
-    assert preview["relation_count_before"] == 5 and preview["relation_count_after"] == 3
+    assert preview["relation_count_before"] == 4 and preview["relation_count_after"] == 2
     assert storage.active("n") == original
     merged = revisions.merge("n", body, IDENTITY)["graph_version"]
     result = snapshot(storage, merged)
     assert len(result["entities"]) == 3
     target = next(e for e in result["entities"].values() if e["name"] == "人工确定的名称")
     assert {"甲", "乙", "丁"} <= set(target["aliases"])
-    assert {b["entity_id"] for b in result["bindings"] if b["mention_id"] in {"0", "2", "10", "30"}} == {target["id"]}
+    assert {m["start_char"] for m in target["mentions"]} == {0, 2, 10, 30}
     assert len(revisions.corrections("n", merged)["items"]) == 1
     assert revisions.history("n", IDENTITY)["total"] == 2
     assert snapshot(storage, original) == before
@@ -216,20 +189,6 @@ def test_batch_rejects_invalid_members_without_publishing_or_applying_any_change
         assert storage.active("n") == original and revisions.history("n", IDENTITY)["total"] == 1
 
 
-def test_existing_two_entity_rules_remain_replayable(graph):
-    storage, revisions, original, entities = graph
-    merged = revisions.merge("n", merge_body(original, entities), IDENTITY)["graph_version"]
-    rules = revisions.corrections("n", merged)["items"]
-    rules[0].pop("entity_ids")
-    rules[0].pop("entity_names")
-    rules[0]["source_entity_id"] = entities["甲"]["id"]
-    with storage.connect() as db:
-        db.execute("UPDATE graph_revisions SET corrections=? WHERE version=?", (encode(rules), merged))
-    rebuilt, _ = seed(storage, apply=True)
-    assert len(snapshot(storage, rebuilt)["entities"]) == 4
-    assert revisions.corrections("n", rebuilt)["items"][0]["status"] == "applied"
-
-
 @pytest.mark.parametrize("variant,status", [(None, "applied"), ("satisfied", "satisfied"),
     ("missing", "pending"), ("split", "pending"), ("outsider", "pending")])
 def test_rebuild_matches_source_mentions_and_exposes_conflicts(graph, variant, status):
@@ -265,9 +224,9 @@ def test_pending_correction_can_be_skipped_or_replaced_and_wrong_source_is_not_r
 
 def test_merge_guards_and_transaction_rollback(graph, monkeypatch):
     storage, revisions, version, entities = graph
-    for body, code in [(merge_body(version, entities, "甲", "甲"), "graph_invalid_merge"),
-                       (merge_body(version, entities, "甲", "剑"), "graph_invalid_merge"),
-                       (MergeEntitiesRequest(version=version, source_id="missing", target_id=entities["乙"]["id"]), "graph_object_not_found")]:
+    for body, code in [(merge_body(version, entities, "甲", "剑"), "graph_invalid_merge"),
+                       (MergeEntitiesRequest(version=version, entity_ids=["missing", entities["乙"]["id"]],
+                                             canonical_name="乙"), "graph_object_not_found")]:
         with pytest.raises(GraphError) as error:
             revisions.merge("n", body, IDENTITY)
         assert error.value.code == code
@@ -294,24 +253,6 @@ def test_merge_guards_and_transaction_rollback(graph, monkeypatch):
     with pytest.raises(GraphError) as error:
         revisions.merge("n", merge_body(restored, entities), IDENTITY, preview=True)
     assert error.value.code == "graph_job_conflict"
-
-
-def test_schema_three_upgrade_backfills_history_without_touching_model_data(tmp_path):
-    folder = tmp_path / "knowledge_graph"
-    folder.mkdir()
-    with sqlite3.connect(folder / "graph.sqlite3") as db:
-        db.executescript(SCHEMA.replace(JOURNAL_SCHEMA, "").replace(RECOVERY_SCHEMA, "").replace(REVISION_SCHEMA, "").replace("user_version=7", "user_version=3"))
-        db.execute("INSERT INTO graph_versions VALUES('old','n','published','f',?,'{}',?,?,'{}')", (encode(IDENTITY), now(), now()))
-        db.execute("INSERT INTO graph_novels VALUES('n','old')")
-    storage = GraphStorage(tmp_path)
-    storage.open()
-    try:
-        assert storage.active("n") == "old"
-        assert GraphRevisions(storage).history("n", IDENTITY)["items"][0]["operation"] == "build"
-        with storage.connect() as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 7
-    finally:
-        storage.close()
 
 
 def test_http_merge_rebuild_restore_restart_and_old_agent_snapshot(tmp_path, monkeypatch):

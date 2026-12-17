@@ -119,7 +119,6 @@ class PhaseRecovery:
         self.service, self.job = service, job
         self.lock = threading.Lock()
         self.outage_units = set()
-        self.pending = False
 
     def failure(self, unit_id, details):
         with self.lock:
@@ -135,11 +134,7 @@ class PhaseRecovery:
         with self.lock:
             self.outage_units.clear()
 
-    def barrier(self):
-        if self.pending:
-            raise PendingUnits()
-
-    def map(self, function, items, workers, *, check=lambda: None, on_error=lambda: None, defer_barrier=False):
+    def map(self, function, items, workers, *, check=lambda: None, on_error=lambda: None):
         """Only request failures are isolated; coding/storage/cancellation errors stay fatal."""
         items = list(items)
         missing = object()
@@ -156,7 +151,7 @@ class PhaseRecovery:
         results = parallel_map(guarded, enumerate(items), workers, check=check, on_error=on_error)
         failed = [i for i, value in enumerate(results) if value is missing]
         retry = [i for i in failed if errors[i].details["retryable"]]
-        if retry and not defer_barrier:
+        if retry:
             self.service.storage.update_job(self.job["job_id"], recovery_state="supplementing")
             self.service.storage.event(self.job["job_id"], "graph_supplement_started", "warning")
             for i, value in zip(retry, parallel_map(guarded, [(i, items[i]) for i in retry], workers,
@@ -164,7 +159,5 @@ class PhaseRecovery:
                 results[i] = value
             self.service.storage.update_job(self.job["job_id"], recovery_state="processing")
         if any(value is missing for value in results):
-            if not defer_barrier:
-                raise PendingUnits()
-            self.pending = True
-        return [value for value in results if value is not missing]
+            raise PendingUnits()
+        return results

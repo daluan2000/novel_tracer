@@ -197,7 +197,7 @@ def graph_request_retries() -> int:
 
 
 def graph_max_output_tokens() -> int:
-    raw = os.getenv("NOVEL_AGENT_GRAPH_MAX_OUTPUT_TOKENS", "6144").strip()
+    raw = os.getenv("NOVEL_AGENT_GRAPH_MAX_OUTPUT_TOKENS", "3072").strip()
     try:
         value = int(raw)
     except ValueError as exc:
@@ -221,13 +221,5 @@ def graph_extraction_concurrency() -> int:
     return _graph_integer("NOVEL_AGENT_GRAPH_EXTRACTION_CONCURRENCY", 4, 1, 16)
 
 
-def graph_resolution_concurrency() -> int:
-    return _graph_integer("NOVEL_AGENT_GRAPH_RESOLUTION_CONCURRENCY", 4, 1, 16)
-
-
 def graph_rate_limit_retries() -> int:
     return _graph_integer("NOVEL_AGENT_GRAPH_RATE_LIMIT_RETRIES", 3, 0, 5)
-
-
-def graph_min_entity_mentions() -> int:
-    return _graph_integer("NOVEL_AGENT_GRAPH_MIN_ENTITY_MENTIONS", 3, 1, 100)

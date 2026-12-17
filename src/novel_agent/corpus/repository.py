@@ -5,6 +5,7 @@ from pathlib import Path
 from novel_agent.corpus.loader import load_novel
 from novel_agent.corpus.models import NovelChunk, NovelDocument, SearchHit
 from novel_agent.corpus.retrieval.embeddings import create_embedding_provider
+from novel_agent.corpus.retrieval.models import GraphRetriever
 from novel_agent.corpus.retrieval.service import RetrievalService
 from novel_agent.runtime.config import EmbeddingConfig
 
@@ -80,8 +81,10 @@ class NovelCorpus:
         top_k: int = 5,
         start_section_id: str | None = None,
         end_section_id: str | None = None,
+        *,
+        graph_reader: GraphRetriever | None = None,
     ) -> list[SearchHit]:
-        """Search passage-level lexical and dense indexes with lexical fallback."""
+        """Search passages through the available keyword, dense, and graph indexes."""
 
         if start_section_id is not None and start_section_id not in self._section_index:
             raise ValueError(f"起始章节不存在：{start_section_id}")
@@ -103,7 +106,7 @@ class NovelCorpus:
             section.section_id
             for section in self.document.sections[start_index : end_index + 1]
         }
-        return self._retrieval.search(keyword, top_k, allowed_section_ids)
+        return self._retrieval.search(keyword, top_k, allowed_section_ids, graph_reader)
 
     def retrieval_status(self) -> dict:
         """Return safe, public index readiness information."""

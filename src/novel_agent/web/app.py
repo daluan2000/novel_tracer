@@ -229,6 +229,7 @@ def create_app(
                     top_k,
                     start_section_id=resolve_chapter_id(start_section_id, "起始"),
                     end_section_id=resolve_chapter_id(end_section_id, "结束"),
+                    graph_reader=knowledge_graph.capture(novel_id),
                 )
             ]
         except KeyError as exc:

@@ -185,7 +185,7 @@ describe('App upload workflow', () => {
   it('uses one compact title and routes graph subpages through browser history', async () => {
     const saved = await vi.mocked(api.uploadNovel).getMockImplementation()!(new File([], 'ignored.txt'))
     vi.mocked(api.novels).mockResolvedValue({ items: [saved], total: 1 })
-    window.history.replaceState(null, '', '#/graph')
+    window.history.replaceState(null, '', '#/graph/explore')
     const wrapper = mount(App, { global: { stubs: { KnowledgeGraphPanel: true } } })
     await flushPromises()
     expect(window.location.hash).toBe('#/graph/explore')

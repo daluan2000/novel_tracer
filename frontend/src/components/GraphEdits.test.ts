@@ -19,7 +19,7 @@ const history: GraphHistory = { graph_version: 'v2', offset: 0, limit: 20, total
   { version: 'v1', parent_version: null, operation: 'build', created_at: '2026-11-24T00:00:00Z', details: {},
     restored_from: null, entity_count: 3, relation_count: 8, current: false, can_restore: true, restore_blocked_reason: null },
 ] }
-const rule: GraphCorrection = { id: 'rule', basis_version: 'v1', source_name: '乙', target_name: '甲', status: 'pending', reason: '原身份已拆分' }
+const rule: GraphCorrection = { id: 'rule', basis_version: 'v1', entity_names: ['乙', '甲'], target_name: '甲', status: 'pending', reason: '原身份已拆分' }
 const props = { novelId: 'n', version: 'v2', root: first, running: false, pendingCorrections: 1 }
 const mutation = { graph_version: 'v3', operation: 'merge' as const, details: {} }
 

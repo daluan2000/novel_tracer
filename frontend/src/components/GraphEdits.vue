@@ -70,7 +70,7 @@ function beginMerge(rule?: GraphCorrection) {
   cancelSearch()
   mergeOpen.value = true; step.value = 1; entityTab.value = 'merge'; preview.value = null; replacing.value = rule?.id; error.value = ''; success.value = ''
   selected.value = !rule && props.root ? [props.root] : []
-  query.value = rule?.entity_names?.[0] || rule?.source_name || ''
+  query.value = rule?.entity_names[0] || ''
   canonicalName.value = rule?.target_name || props.root?.name || ''; choices.value = []
   scheduleSearch()
 }
@@ -153,12 +153,12 @@ function showCorrections() { entityTab.value = 'corrections'; void loadCorrectio
   <section v-show="active" class="graph-edits" aria-label="人工修正与修改历史">
     <p v-if="running" class="notice">构建期间暂不能合并或回退，历史仍可查看。</p><p v-if="error" role="alert" class="field-error">{{ error }}</p><p v-if="success" role="status" class="success-notice">{{ success }}</p>
     <template v-if="section === 'entities'">
-      <nav class="segmented-tabs entity-tabs" aria-label="实体整理任务"><button :aria-current="entityTab === 'merge' ? 'page' : undefined" @click="entityTab = 'merge'">实体合并</button><button :aria-current="entityTab === 'corrections' ? 'page' : undefined" :disabled="busy || !version" @click="showCorrections">待确认人工修正（{{ pendingCorrections }}）</button><button :aria-current="entityTab === 'mentions' ? 'page' : undefined" :disabled="!version" @click="entityTab = 'mentions'">待确认提及</button></nav>
+      <nav class="segmented-tabs entity-tabs" aria-label="实体整理任务"><button :aria-current="entityTab === 'merge' ? 'page' : undefined" @click="entityTab = 'merge'">实体合并</button><button :aria-current="entityTab === 'corrections' ? 'page' : undefined" :disabled="busy || !version" @click="showCorrections">待确认人工修正（{{ pendingCorrections }}）</button><button :aria-current="entityTab === 'mentions' ? 'page' : undefined" :disabled="!version" @click="entityTab = 'mentions'">别名冲突</button></nav>
       <div v-show="entityTab === 'merge'" class="entity-task-body">
         <GraphMergeFlow v-if="mergeOpen" :selected="selected" :choices="choices" :query="query" :canonical-name="canonicalName" :preview="preview" :step="step" :blocked="blocked" :busy="busy" :valid="!!mergeBody" :replacing="!!replacing" @update:query="query = $event" @update:canonical-name="rename" @update:step="step = $event" @choose="choose" @remove="remove" @preview="previewMerge" @merge="merge" @cancel="mergeOpen = false" />
         <div v-else class="entity-intro"><div class="merge-illustration"><span>名称 A</span><span>名称 B</span><i>→</i><strong>同一个身份</strong></div><h2>把不同的名字，整理成同一个人</h2><p>对比同类型实体，确定规范名称，再检查合并影响。<br />每次修改都会保存为新版本，可随时追溯。</p><button type="button" class="button primary" :disabled="blocked" @click="beginMerge()">合并实体</button><p v-if="!version" class="muted-caption">请先构建可用图谱，再进行实体整理。</p></div>
       </div>
-      <section v-show="entityTab === 'corrections'" class="graph-corrections"><p class="muted-caption">重建后身份无法明确匹配时，不会强行合并。逐条核对后重新选择或跳过。</p><ul class="correction-grid"><li v-for="rule in corrections" :key="rule.id"><span class="status-pill">待确认</span><h3>{{ rule.source_name }} <span>→</span> {{ rule.target_name }}</h3><p>{{ rule.reason }}</p><div class="toolbar-actions"><button class="button secondary" :disabled="blocked" @click="beginMerge(rule)">重新选择实体</button><button class="text-button" :disabled="blocked" @click="skip(rule)">跳过本次应用</button></div></li></ul><div v-if="!corrections.length" class="compact-empty">{{ busy ? '正在读取…' : '暂无待确认的人工修正' }}</div></section>
+      <section v-show="entityTab === 'corrections'" class="graph-corrections"><p class="muted-caption">重建后身份无法明确匹配时，不会强行合并。逐条核对后重新选择或跳过。</p><ul class="correction-grid"><li v-for="rule in corrections" :key="rule.id"><span class="status-pill">待确认</span><h3>{{ rule.entity_names.join('、') }} <span>→</span> {{ rule.target_name }}</h3><p>{{ rule.reason }}</p><div class="toolbar-actions"><button class="button secondary" :disabled="blocked" @click="beginMerge(rule)">重新选择实体</button><button class="text-button" :disabled="blocked" @click="skip(rule)">跳过本次应用</button></div></li></ul><div v-if="!corrections.length" class="compact-empty">{{ busy ? '正在读取…' : '暂无待确认的人工修正' }}</div></section>
       <div v-show="entityTab === 'mentions'" class="entity-mentions"><slot name="unresolved" /></div>
     </template>
     <GraphHistoryPage v-else :novel-id="novelId" :active="active" :revisions="history" :total="historyTotal" :busy="busy" :blocked="blocked" @refresh="loadHistory()" @more="loadHistory(true)" @restore="restoreTarget = $event" />

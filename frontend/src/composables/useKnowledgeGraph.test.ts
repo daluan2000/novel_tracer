@@ -34,7 +34,7 @@ describe('useKnowledgeGraph', () => {
     const { graph, wrapper } = setup()
     await flushPromises()
     graph.root.value = node
-    const filters = { startChapterId: 'book-1:s1', endChapterId: 'book-1:s2', entityTypes: ['person'], relationTypes: ['knows'] }
+    const filters = { startChapterId: 'book-1:s1', endChapterId: 'book-1:s2', entityTypes: ['person'] }
     await graph.query(2, filters)
     expect(graphApi.neighbors).toHaveBeenCalledWith('book-1', 'v1', 'a', 2, filters, expect.any(AbortSignal))
     expect(graph.result.value?.nodes[0]?.name).toBe('甲')

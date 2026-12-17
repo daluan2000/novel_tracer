@@ -21,12 +21,12 @@ vi.mock('cytoscape', async importOriginal => {
 
 const result: GraphResult = {
   graph_version: 'v1', truncated: false, truncation_reason: null, search_complete: true, paths: [],
-  nodes: Array.from({ length: 30 }, (_, i) => ({ id: `n${i}`, name: i ? `人物${i}` : '祥子', type: 'person', aliases: [] })),
-  edges: Array.from({ length: 29 }, (_, i) => ({ id: `e${i}`, source: 'n0', target: `n${i + 1}`, type: 'friend', polarity: 'affirmed', statement_mode: 'narration', evidence_total: 3, evidence_groups: [] })),
+  nodes: Array.from({ length: 30 }, (_, i) => ({ id: `n${i}`, name: i ? `人物${i}` : '祥子', type: 'person', aliases: i ? [] : ['骆驼祥子', '祥哥'] })),
+  edges: Array.from({ length: 29 }, (_, i) => ({ id: `e${i}`, source: 'n0', target: `n${i + 1}`, type: 'related', evidence_total: 3, evidence_groups: [] })),
 }
 
 async function mountCanvas() {
-  const wrapper = mount(KnowledgeGraphCanvas, { props: { result, resetKey: 'test', labels: { friend: '朋友' }, symmetric: ['friend'], rootId: 'n0' } })
+  const wrapper = mount(KnowledgeGraphCanvas, { props: { result, resetKey: 'test', relationLabel: '相关', rootId: 'n0' } })
   Object.defineProperties(wrapper.get('.graph-canvas').element, { clientWidth: { value: 1100 }, clientHeight: { value: 480 } })
   await vi.waitFor(() => expect(graph.cy).toBeDefined())
   await flushPromises()
@@ -69,13 +69,22 @@ describe('graph readability', () => {
     cy.getElementById('e0').emit('mouseover')
     await flushPromises()
     expect(wrapper.get('.graph-inspector').text()).toContain('祥子 ↔ 人物1')
-    expect(wrapper.get('.graph-inspector').text()).toContain('朋友 · 3 组原文依据')
+    expect(wrapper.get('.graph-inspector').text()).toContain('相关 · 3 组原文依据')
     const focused = cy.getElementById('e0')
+    expect(focused.style('target-arrow-shape')).toBe('none')
     expect(Number.parseFloat(focused.style('font-size')) * cy.zoom()).toBeGreaterThanOrEqual(13)
     expect(Number.parseFloat(focused.style('text-background-padding')) * cy.zoom()).toBeGreaterThanOrEqual(8)
     expect(cy.getElementById('e1').hasClass('faded')).toBe(true)
     focused.emit('mouseout')
     expect(cy.elements('.faded')).toHaveLength(0)
+  })
+
+  it('marks one node for all aliases and lists them when the node is selected', async () => {
+    const wrapper = await mountCanvas()
+    const cy = graph.cy!
+    expect(cy.nodes('.has-aliases')).toHaveLength(1)
+    expect(cy.getElementById('n0').data('label')).toBe('祥子')
+    expect(wrapper.get('.graph-inspector').text()).toContain('又名 骆驼祥子、祥哥')
   })
 
   it('shows all labels at a readable zoom and keeps a selected edge visible in automatic mode', async () => {

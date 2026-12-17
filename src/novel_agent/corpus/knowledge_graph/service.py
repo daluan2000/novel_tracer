@@ -21,25 +21,24 @@ from langchain_core.utils.function_calling import convert_to_openai_tool
 
 from novel_agent.runtime.config import (ModelConfig, structured_output_retries, graph_request_timeout_seconds,
     graph_request_retries, graph_max_output_tokens, graph_extraction_concurrency,
-    graph_resolution_concurrency, graph_rate_limit_retries, graph_min_entity_mentions)
+    graph_rate_limit_retries)
 from novel_agent.runtime.structured_output import invoke_structured, StructuredOutputError
-from .extraction import (EXTRACTION_PROMPT, COMPACT_EXTRACTION_PROMPT, validate_batch,
-    validate_compact_batch, core_candidate_counts, compact_window, windows, split_window)
+from novel_agent.runtime.tracing import model_usage_event
+from .extraction import (EXTRACTION_PROMPT, WINDOW_CHARS, SEGMENT_CHARS,
+                         assemble, can_split, split_window, validate_batch, windows)
 from .concurrency import BuildStopped
-from .models import (CatalogDecision, MentionBindingBatch, ExtractionBatch, CompactExtractionBatch,
-                     GraphError, GraphOutputLimitError)
+from .models import GraphError, GraphOutputLimitError, IndexBatch
 from .ontology import PARSER_VERSION, RULE_VERSION, digest, ontology_payload
-from .output_contracts import output_contract
 from .query import GraphReadSession
 from .revisions import GraphRevisions
-from .catalog import BINDING_PROMPT, CATALOG_PROMPT, build_catalog
 from .storage import GraphStorage, encode, now
-from .recovery import PhaseRecovery, RequestFailure, PendingUnits, SUMMARIES, classify, safe_message
+from .recovery import PhaseRecovery, RequestFailure, SUMMARIES, classify, safe_message
 from .journal import RequestJournal, coverage_summary
-from .stages import PHASE_STAGE, IMPACTS, permissions, unit_phase
+from .stages import PHASE_STAGE, IMPACTS, permissions
 
 LOGGER = logging.getLogger(__name__)
 ACTIVE = {"queued", "building", "stopping"}
+INDEX_TOOL = convert_to_openai_tool(IndexBatch)
 
 
 def rate_limit_delay(error: BaseException, retry: int) -> float | None:
@@ -162,20 +161,16 @@ class KnowledgeGraphService:
             graph_request_retries()
             graph_max_output_tokens()
             graph_extraction_concurrency()
-            graph_resolution_concurrency()
             graph_rate_limit_retries()
-            graph_min_entity_mentions()
             return config
         except (ValueError, RuntimeError) as exc:
             raise GraphError("graph_model_not_configured", "请先配置有效的聊天模型。") from exc
 
     def _fingerprint(self, item, config):
         return digest({"source": source_identity(item), "model": model_identity(config),
-                       "rules": RULE_VERSION, "core_chars": 2500, "context_chars": 300,
-                       "minimum_mentions": graph_min_entity_mentions(), "identity_pipeline": "catalog-v1",
-                       "prompts": digest([EXTRACTION_PROMPT, COMPACT_EXTRACTION_PROMPT, CATALOG_PROMPT, BINDING_PROMPT]), "ontology": ontology_payload(),
-                       "schemas": digest([ExtractionBatch.model_json_schema(), CompactExtractionBatch.model_json_schema(),
-                                          CatalogDecision.model_json_schema(), MentionBindingBatch.model_json_schema()])})
+                       "rules": RULE_VERSION, "window_chars": WINDOW_CHARS, "segment_chars": SEGMENT_CHARS,
+                       "prompt": EXTRACTION_PROMPT, "ontology": ontology_payload(),
+                       "schema": IndexBatch.model_json_schema()})
 
     def status(self, novel_id):
         item = self.novels.get(novel_id)
@@ -191,7 +186,6 @@ class KnowledgeGraphService:
                   "timeout_retries": graph_request_retries() if config else None,
                   "max_output_tokens": graph_max_output_tokens() if config else None,
                   "extraction_concurrency": graph_extraction_concurrency() if config else None,
-                  "resolution_concurrency": graph_resolution_concurrency() if config else None,
                   "rate_limit_retries": graph_rate_limit_retries() if config else None,
                   "ontology": ontology_payload()}
         if self.error_code:
@@ -227,7 +221,7 @@ class KnowledgeGraphService:
             usage = {"request_count": len(attempts), "reported_input_tokens": 0, "reported_output_tokens": 0,
                      "unknown_request_count": 0, "failed_request_count": 0}
             for a in attempts:
-                phase = {"extract": "extracting", "catalog": "cataloging", "link": "linking", "audit": "auditing"}.get(a["unit_id"].split(":", 1)[0], "resolving")
+                phase = "extracting"
                 model_seconds[phase] = model_seconds.get(phase, 0) + (a["elapsed_ms"] or 0) / 1000
                 u = json.loads(a["usage_json"]) if a["usage_json"] else {}
                 usage["reported_input_tokens"] += u.get("input_tokens") or 0
@@ -241,24 +235,12 @@ class KnowledgeGraphService:
             failed_by_phase = {row[0]: row[1] for row in db.execute("SELECT phase,COUNT(*) FROM graph_unit_recovery WHERE version=? AND failed=1 GROUP BY phase", (version,))}
             latest_failure = db.execute("SELECT error_json FROM graph_unit_recovery WHERE version=? AND failed=1 ORDER BY updated_at DESC LIMIT 1", (version,)).fetchone()
             interruptions = db.execute("SELECT COUNT(*) FROM graph_events WHERE job_id=? AND (code IN ('service_interrupted','graph_stop_requested') OR (level='error' AND code!='graph_unit_deferred' AND code NOT LIKE 'graph_processing_failure:%'))", (job["job_id"],)).fetchone()[0]
-            quality = totals.get("quality_stats")
-            if quality is not None:
-                quality.setdefault("ambiguous_count", db.execute("SELECT COUNT(*) FROM graph_events WHERE job_id=? AND code='entity_identity_ambiguous'", (job["job_id"],)).fetchone()[0])
-                quality.setdefault("identity_rejected_count", quality["filtered_reasons"].get("identity_evidence", 0) + db.execute(
-                    "SELECT COUNT(*) FROM graph_events WHERE job_id=? AND code IN ('entity_identity_evidence_rejected','entity_identity_conflict_rejected')", (job["job_id"],)).fetchone()[0]
-                )
-                quality["batch_request_count"] = sum(a["unit_id"].startswith(("catalog:", "link:", "audit:", "resolve:batch:")) for a in attempts)
-        def progress(kind):
-            result = {"completed": counts.get((kind, "completed"), 0),
-                      "total": sum(n for (k, state), n in counts.items() if k == kind and state != "split")}
-            if counts.get((kind, "extracted"), 0):
-                result["cached"] = counts[(kind, "extracted")]
-            kinds = {"extract": "extracting", "cataloging": "cataloging", "linking": "linking", "auditing": "auditing"}
-            result["failed"] = failed_by_phase.get(kinds.get(kind, kind), 0)
-            if counts.get((kind, "skipped"), 0):
-                result["skipped"] = counts[(kind, "skipped")]
-            result["pending"] = max(0, result["total"] - result["completed"] - result["failed"] - result.get("skipped", 0))
-            return result
+        extraction = {"completed": counts.get(("extract", "completed"), 0),
+                      "total": sum(n for (_, state), n in counts.items() if state != "split"),
+                      "cached": counts.get(("extract", "extracted"), 0),
+                      "failed": failed_by_phase.get("extracting", 0),
+                      "skipped": counts.get(("extract", "skipped"), 0)}
+        extraction["pending"] = max(0, extraction["total"] - sum(extraction[key] for key in ("completed", "failed", "skipped")))
         elapsed = job["elapsed_seconds"]
         clock = self.running_since
         if clock and clock[0] == job["job_id"]:
@@ -268,14 +250,11 @@ class KnowledgeGraphService:
         if phase_clock and phase_clock[0] == job["job_id"]:
             phase_seconds[phase_clock[1]] = phase_seconds.get(phase_clock[1], 0) + time.monotonic() - phase_clock[2]
         return {"job_id": job["job_id"], "graph_version": version, "status": job["status"], "phase": job["phase"],
-                "stop_requested": bool(job["stop_requested"]), "extraction": progress("extract"),
-                "resolution": {key: sum(progress(kind)[key] for kind in ("resolve", "cataloging", "linking", "auditing")) for key in ("completed", "total")},
-                "catalog": progress("cataloging"), "binding": progress("linking"), "audit": progress("auditing"),
+                "stop_requested": bool(job["stop_requested"]), "extraction": extraction,
                 "entity_count": totals.get("entity_count", 0),
                 "relation_count": totals.get("relation_count", 0), "usage": usage,
                 "elapsed_seconds": elapsed, "error_code": job["error_code"], "events": events,
                 "phase_elapsed_seconds": phase_seconds, "phase_model_seconds": model_seconds,
-                "quality_stats": quality,
                 "coverage": coverage_summary(totals),
                 "novel_id": job["novel_id"], "failed_unit_count": failed_units,
                 "recovery_state": job.get("recovery_state", "processing"),
@@ -305,13 +284,6 @@ class KnowledgeGraphService:
                         raise GraphError("graph_job_conflict", "该任务无法继续。")
                     if row[0] != fingerprint:
                         raise GraphError("graph_fingerprint_changed", "正文或模型配置已变化，请重建。")
-                    if current["error_code"] in {"graph_model_timeout", "graph_model_output_limit"}:
-                        # Legacy attempts used a generic request-failed code. Preserve
-                        # the known timeout on the pending unit before clearing job.error_code.
-                        failed = db.execute("SELECT unit_id FROM graph_attempts WHERE version=? AND status='failed' ORDER BY rowid DESC LIMIT 1", (current["version"],)).fetchone()
-                        if failed:
-                            db.execute("UPDATE graph_units SET result_json=? WHERE version=? AND unit_id=? AND kind='extract' AND status='pending'",
-                                (encode({"last_error_code": current["error_code"]}), current["version"], failed[0]))
                     db.execute("UPDATE graph_jobs SET status='queued',stop_requested=0,error_code=NULL,recovery_cycle=recovery_cycle+1,recovery_state='processing',updated_at=? WHERE job_id=?", (now(), current["job_id"]))
                 else:
                     active = self.storage.active(novel_id)
@@ -417,41 +389,8 @@ class KnowledgeGraphService:
         return result
 
     def _skip_context(self, novel_id, version, unit_id):
-        if unit_id.startswith("extract:"):
-            location = self._request_window(novel_id, version, unit_id)[1]
-            return {**location, "phase": "extracting", "impact_summary": IMPACTS["extracting"]}
-        with self.storage.connect() as db:
-            version_row = db.execute("SELECT source_identity FROM graph_versions WHERE novel_id=? AND version=?", (novel_id, version)).fetchone()
-            unit = self.storage.unit(version, unit_id)
-            if not version_row or json.loads(version_row[0]) != source_identity(self.novels.get(novel_id)):
-                raise GraphError("graph_skip_conflict", "原文或位置映射已变化，无法处理此批次。")
-            if not unit or not unit["input_hash"] or not unit_phase(unit_id):
-                raise GraphError("graph_skip_conflict", "批次检查点不可用，请刷新状态。")
-            snapshot = db.execute("SELECT p.content_json FROM graph_attempts a JOIN graph_attempt_content c USING(attempt_id) "
-                                  "JOIN graph_payloads p ON p.hash=c.request_hash WHERE a.version=? AND a.unit_id=? ORDER BY a.rowid DESC LIMIT 1",
-                                  (version, unit_id)).fetchone()
-        payload = None
-        if snapshot:
-            for message in json.loads(snapshot[0]).get("messages", []):
-                if message.get("role") != "user" or not isinstance(message.get("content"), str):
-                    continue
-                try:
-                    candidate = json.loads(message["content"])
-                except ValueError:
-                    continue
-                if digest(candidate) == unit["input_hash"]:
-                    payload = candidate
-                    break
-            if payload is None:
-                raise GraphError("graph_skip_conflict", "请求内容与检查点哈希不匹配，请刷新状态。")
-        context = {"unit_id": unit_id, "input_hash": unit["input_hash"], "phase": unit_phase(unit_id),
-                   "impact_summary": IMPACTS[unit_phase(unit_id)]}
-        if isinstance(payload, dict):
-            if isinstance(payload.get("mentions"), list):
-                context["affected_mention_count"] = len(payload["mentions"])
-            if isinstance(payload.get("entities"), list):
-                context["affected_entity_count"] = len(payload["entities"])
-        return context
+        _, location = self._request_window(novel_id, version, unit_id)
+        return {**location, "phase": "extracting", "impact_summary": IMPACTS["extracting"]}
 
     def request_builds(self, novel_id, offset=0, limit=20):
         self._available()
@@ -478,7 +417,7 @@ class KnowledgeGraphService:
             parent = self.storage.unit(version, window.unit_id)
             if suffix not in {"a", "b"} or not parent or parent["status"] != "split":
                 raise GraphError("graph_request_content_unavailable", "拆分检查点不可用，无法还原此请求。")
-            window = split_window(item.corpus, window, min_chars=parent["result"].get("split_min_chars", 500))[0 if suffix == "a" else 1]
+            window = split_window(window)[0 if suffix == "a" else 1]
         unit = self.storage.unit(version, unit_id)
         if unit is None or digest(window.payload(item.corpus)) != unit["input_hash"]:
             raise GraphError("graph_request_content_unavailable", "原文与检查点哈希不匹配。")
@@ -495,26 +434,13 @@ class KnowledgeGraphService:
         attempt = detail["attempt"]
         job = self.storage.job(novel_id, attempt["job_id"])
         detail.update(self._unit_permissions(novel_id, job, attempt["unit_id"]), location=None)
-        if attempt["unit_id"].startswith("extract:"):
-            try:
-                window, location = self._request_window(novel_id, attempt["graph_version"], attempt["unit_id"])
-                detail["location"] = location
-                detail["core_text"] = self.novels.get(novel_id).corpus.document.source.text[window.start:window.end]
-                if detail["request"] is None:
-                    with self.storage.connect() as db:
-                        model = json.loads(db.execute("SELECT model_identity FROM graph_versions WHERE version=?", (attempt["graph_version"],)).fetchone()[0])
-                    detail["request"] = {"model": model["model_name"], "messages": [
-                        {"role": "system", "content": EXTRACTION_PROMPT + "\n\n" + output_contract(ExtractionBatch)},
-                        {"role": "user", "content": encode(window.payload(self.novels.get(novel_id).corpus))}],
-                        "tools": [convert_to_openai_tool(ExtractionBatch)]}
-                    detail["content_origin"] = "reconstructed"
-                    detail["reconstruction_limits"] = ["原文及位置已通过检查点哈希验证；提示词为当前标准模板。", "当时实际抽取格式、生成参数、工具选择和重试纠错消息未保存。"]
-            except GraphError as exc:
-                detail["can_skip"] = detail["can_undo"] = False
-                detail["skip_blocked_reason"] = detail["undo_blocked_reason"] = str(exc)
-                detail["reconstruction_limits"] = [str(exc)]
-        elif detail["request"] is None:
-            detail["reconstruction_limits"] = ["此历史请求未保存内容，无法可靠还原。"]
+        try:
+            window, detail["location"] = self._request_window(novel_id, attempt["graph_version"], attempt["unit_id"])
+            detail["core_text"] = self.novels.get(novel_id).corpus.document.source.text[window.start:window.end]
+        except GraphError as exc:
+            detail["can_skip"] = detail["can_undo"] = False
+            detail["skip_blocked_reason"] = detail["undo_blocked_reason"] = str(exc)
+            detail["location_error"] = str(exc)
         return detail
 
     def skip_units(self, novel_id, job_id, body, *, preview=False, undo=False):
@@ -579,31 +505,19 @@ class KnowledgeGraphService:
                 self.storage.add_phase_time(clock[0], clock[1], time.monotonic() - clock[2])
                 self.phase_since = None
 
-    def _set_phase(self, job, phase, stage=None):
+    def _set_phase(self, job, phase):
         with self.lock:
             self._finish_phase()
-            self.storage.advance_stage(job["job_id"], PHASE_STAGE[phase] if stage is None else stage, phase)
+            self.storage.advance_stage(job["job_id"], PHASE_STAGE[phase], phase)
             job["phase"] = phase
             self.phase_since = (job["job_id"], phase, time.monotonic())
 
-    def _invoke(self, job, model, unit_id, schema, prompt, payload, *, timeout_retries=None, location=None):
+    def _invoke(self, job, runnable, unit_id, payload, location):
         self._check_stop(job)
         service = self
-        retries = graph_request_retries() if timeout_retries is None else timeout_retries
+        retries = graph_request_retries()
         recovery = self.recovery
         last_attempt = None
-        if location is None:
-            def find_location(value):
-                if isinstance(value, dict):
-                    if "section_id" in value:
-                        return {key: value[key] for key in ("section_id", "start_char", "end_char") if key in value}
-                    values = value.values()
-                elif isinstance(value, list):
-                    values = value
-                else:
-                    return None
-                return next((found for child in values if (found := find_location(child))), None)
-            location = find_location(payload)
         class TrackedRunnable:
             def invoke(self, messages):
                 nonlocal last_attempt
@@ -619,9 +533,9 @@ class KnowledgeGraphService:
                     last_attempt = attempt
                     service.storage.start_attempt(attempt, job["version"], unit_id)
                     service.journal.start(attempt, {"model": job["model_snapshot"]["model_name"],
-                        "messages": convert_to_openai_messages(messages), "tools": [convert_to_openai_tool(schema)],
-                        "tool_choice": {"type": "function", "function": {"name": schema.__name__}},
-                        "parameters": job["model_snapshot"]["parameters"], "schema_name": schema.__name__})
+                        "messages": convert_to_openai_messages(messages), "tools": [INDEX_TOOL],
+                        "tool_choice": {"type": "function", "function": {"name": IndexBatch.__name__}},
+                        "parameters": job["model_snapshot"]["parameters"], "schema_name": IndexBatch.__name__})
                     started = time.monotonic()
                     try:
                         response = runnable.invoke(messages)
@@ -655,7 +569,6 @@ class KnowledgeGraphService:
                         continue
                     model_elapsed = time.monotonic() - started
                     service.journal.response(attempt, response)
-                    from novel_agent.runtime.tracing import model_usage_event
                     usage = model_usage_event(response, "graph_" + job["phase"], model_elapsed)
                     limited = response_output_limited(response)
                     service.storage.finish_attempt(attempt, model_elapsed * 1000, usage=usage,
@@ -663,22 +576,19 @@ class KnowledgeGraphService:
                     if limited:
                         raise GraphOutputLimitError()
                     return response
-        runnable = model.with_structured_output(schema, method="function_calling", include_raw=True)
         def diagnostic(data):
-            details = {"unit_id": unit_id, "schema": schema.__name__, "failure_reason": data["failure_reason"],
+            details = {"unit_id": unit_id, "schema": IndexBatch.__name__, "failure_reason": data["failure_reason"],
                        "structured_attempt": data["attempt"]}
             self.storage.event(job["job_id"], data["diagnostic_code"], "warning", details)
             if last_attempt and data["diagnostic_code"] in {"structured_output_retry", "structured_output_failed"}:
                 code = "graph_structured_output_failed"
                 self.storage.annotate_attempt_failure(last_attempt, {**details, "code": code, "summary": SUMMARIES[code]})
             LOGGER.warning("Graph structured output job=%s unit=%s schema=%s attempt=%s reason=%s fields=%s",
-                job["job_id"], unit_id, schema.__name__, data["attempt"], data["failure_reason"],
+                job["job_id"], unit_id, IndexBatch.__name__, data["attempt"], data["failure_reason"],
                 data.get("validation_issues", []))
         # Format-only guidance does not invalidate completed semantic checkpoints.
-        contract = output_contract(schema)
-        request_prompt = prompt + "\n\n" + contract if contract else prompt
         try:
-            value = invoke_structured(TrackedRunnable(), [SystemMessage(content=request_prompt), HumanMessage(content=encode(payload))], schema,
+            value = invoke_structured(TrackedRunnable(), [SystemMessage(content=EXTRACTION_PROMPT), HumanMessage(content=encode(payload))], IndexBatch,
                 source_node="graph_" + job["phase"], retries=structured_output_retries(),
                 on_diagnostic=diagnostic, sleeper=lambda seconds: self._wait_for_retry(job, seconds)).value
         except (RequestFailure, StructuredOutputError, GraphOutputLimitError) as exc:
@@ -713,203 +623,85 @@ class KnowledgeGraphService:
             "thinking_mode": graph_config.thinking_mode, "timeout_seconds": graph_config.request_timeout_seconds}}
         local = threading.local()
 
-        def get_model():
-            if not hasattr(local, "model"):
-                local.model = self.model_factory() if self.model_factory else graph_config.create_model(
+        def get_extractor():
+            if not hasattr(local, "extractor"):
+                model = self.model_factory() if self.model_factory else graph_config.create_model(
                     max_retries=0, max_tokens=graph_max_output_tokens())
-            return local.model
+                local.extractor = model.with_structured_output(IndexBatch, method="function_calling", include_raw=True)
+            return local.extractor
 
-        compact = threading.Event()
-        with self.storage.connect() as db:
-            had_output_limit = bool(db.execute("SELECT 1 FROM graph_attempts WHERE version=? AND error_code='graph_model_output_limit' LIMIT 1", (job["version"],)).fetchone())
-            compact_event = db.execute("SELECT 1 FROM graph_events WHERE job_id=? AND code='graph_extraction_compact_fallback' LIMIT 1", (job["job_id"],)).fetchone()
-        if had_output_limit:
-            compact.set()
-        if had_output_limit and not compact_event:
-            self.storage.event(job["job_id"], "graph_extraction_compact_fallback", "warning")
-        def extract_children(children, sequence):
-            failure = None
-            for child in children:
+        def extract(entry):
+            sequence, window = entry
+            self._check_stop(job)
+            unit_id = window.unit_id
+            saved = self.storage.unit(job["version"], unit_id)
+            if saved and saved["status"] == "skipped":
+                return []
+            if saved and saved["status"] == "completed":
+                return [saved["result"]]
+            if saved and saved["status"] == "split":
+                return extract_children(sequence, window)
+
+            payload = window.payload(corpus)
+            input_hash = digest(payload)
+            if saved and saved["input_hash"] != input_hash:
+                raise GraphError("graph_checkpoint_invalid", "抽取批次与原文不匹配。")
+            if not saved:
+                self.storage.save_unit(job["version"], unit_id, "extract", sequence, input_hash, {}, "pending")
+            if saved and saved["status"] == "extracted":
                 try:
-                    extract(child, sequence)
+                    batch = IndexBatch.model_validate(saved["result"])
+                except ValueError as exc:
+                    raise GraphError("graph_checkpoint_invalid", "已缓存的抽取结果格式不匹配。") from exc
+            else:
+                try:
+                    batch = self._invoke(job, get_extractor(), unit_id, payload,
+                        location={"chunk_id": window.chunk_id, "start_char": window.start, "end_char": window.end,
+                                  "section_id": corpus.get_chunk(window.chunk_id).section_id})
+                except RequestFailure as exc:
+                    if exc.code not in {"graph_model_input_limit", "graph_model_output_limit"} or not can_split(window):
+                        raise
+                    children = split_window(window)
+                    self.storage.split_unit(job["version"], unit_id,
+                        [(child.unit_id, digest(child.payload(corpus))) for child in children], sequence)
+                    self.storage.event(job["job_id"],
+                        "graph_extraction_input_split" if exc.code == "graph_model_input_limit" else "graph_extraction_output_split",
+                        "warning")
+                    return extract_children(sequence, window)
+                self.storage.save_unit(job["version"], unit_id, "extract", sequence, input_hash,
+                                       batch.model_dump(), "extracted")
+
+            try:
+                result = validate_batch(corpus, window, batch)
+            except Exception as exc:
+                self.storage.event(job["job_id"], f"graph_processing_failure:{unit_id}:{type(exc).__name__}", "error")
+                raise GraphError("graph_extraction_processing_failed", "原文位置校验失败，已保留抽取结果。") from exc
+            self.storage.save_unit(job["version"], unit_id, "extract", sequence, input_hash, result)
+            for kind, count in result["rejected"].items():
+                if count:
+                    self.storage.event(job["job_id"], f"rejected_{kind}:{count}", "warning")
+            return [result]
+
+        def extract_children(sequence, window):
+            batches, failure = [], None
+            for child in split_window(window):
+                try:
+                    batches.extend(extract((sequence, child)))
                 except RequestFailure as exc:
                     if exc.details["fatal"]:
                         raise
                     failure = exc
             if failure:
                 raise failure
-        def split_extract(w, sequence, reason, min_chars=500, candidate_counts=None):
-            children = split_window(corpus, w, min_chars=min_chars)
-            self.storage.split_unit(job["version"], w.unit_id,
-                [(child.unit_id, digest(child.payload(corpus))) for child in children], sequence,
-                min_chars=min_chars, candidate_counts=candidate_counts)
-            self.storage.event(job["job_id"], reason, "warning")
-            extract_children(children, sequence)
-
-        def extract(w, sequence):
-            self._check_stop(job)
-            saved = self.storage.unit(job["version"], w.unit_id)
-            if saved and saved["status"] == "skipped":
-                return
-            if saved and saved["status"] == "completed":
-                local.batches.append(saved["result"])
-                return
-            if saved and saved["status"] == "split":
-                extract_children(split_window(corpus, w, min_chars=saved["result"].get("split_min_chars", 500)), sequence)
-                return
-            if not saved:
-                self.storage.save_unit(job["version"], w.unit_id, "extract", sequence, digest(w.payload(corpus)), {}, "pending")
-            cached = saved["result"] if saved and saved["status"] == "extracted" else None
-            if cached is not None and not isinstance(cached, dict):
-                raise GraphError("graph_checkpoint_invalid", "已缓存的候选结构不兼容，请检查图谱数据。")
-            previous_error = saved["result"].get("last_error_code") if saved else None
-            if previous_error == "graph_model_output_limit":
-                compact.set()
-            use_compact = cached.get("format") == "compact-v1" if cached is not None else compact.is_set()
-            minimum = 200 if use_compact else 500
-            can_split = w.end - w.start >= minimum * 2
-            if cached is None and can_split and previous_error == "graph_model_timeout":
-                split_extract(w, sequence, "graph_extraction_timeout_split", minimum)
-                return
-            try:
-                input_window, payload = compact_window(corpus, w) if use_compact else (w, w.payload(corpus))
-                schema = CompactExtractionBatch if use_compact else ExtractionBatch
-                if cached is not None:
-                    if saved["input_hash"] != digest(w.payload(corpus)) or cached.get("format") not in {"compact-v1", "full-v1"}:
-                        raise GraphError("graph_checkpoint_invalid", "已缓存片段与当前原文或格式不匹配。")
-                    try:
-                        batch = schema.model_validate(cached["batch"])
-                    except (KeyError, ValueError, TypeError) as exc:
-                        raise GraphError("graph_checkpoint_invalid", "已缓存的候选结构不兼容，请检查图谱数据。") from exc
-                else:
-                    batch = self._invoke(job, get_model(), w.unit_id, schema,
-                        COMPACT_EXTRACTION_PROMPT if use_compact else EXTRACTION_PROMPT, payload,
-                        timeout_retries=0 if can_split else None,
-                        location={"chunk_id": w.chunk_id, "start_char": w.start, "end_char": w.end,
-                                  "section_id": corpus.get_chunk(w.chunk_id).section_id})
-                    # Keep the successfully parsed response before any local validation,
-                    # density decision or materialization can fail. This is schema-checked
-                    # candidate data, never a supplier's raw response or credentials.
-                    self.storage.save_unit(job["version"], w.unit_id, "extract", sequence, digest(w.payload(corpus)),
-                        {"format": "compact-v1" if use_compact else "full-v1", "core_chars": w.end - w.start,
-                         "batch": batch.model_dump()}, "extracted")
-            except Exception as exc:
-                if isinstance(exc, RequestFailure) and (exc.details["fatal"] or exc.code not in {
-                        "graph_model_timeout", "graph_model_output_limit", "graph_model_input_limit"}):
-                    raise
-                input_limit = isinstance(exc, RequestFailure) and exc.code == "graph_model_input_limit"
-                if not is_model_timeout(exc) and not is_output_limit(exc) and not input_limit:
-                    raise
-                self._check_stop(job)
-                if is_output_limit(exc):
-                    compact.set()
-                    if not use_compact:
-                        self.storage.event(job["job_id"], "graph_extraction_compact_fallback", "warning")
-                        if w.end - w.start >= 1000:
-                            split_extract(w, sequence, "graph_extraction_output_split", 200)
-                        else:
-                            self.storage.clear_failure(job["version"], w.unit_id)
-                            extract(w, sequence)
-                        return
-                if not can_split:
-                    raise
-                split_extract(w, sequence, "graph_extraction_output_split" if is_output_limit(exc) else "graph_extraction_input_split" if input_limit else "graph_extraction_timeout_split", minimum)
-                return
-            try:
-                result = validate_compact_batch(corpus, input_window, batch) if use_compact else validate_batch(corpus, w, batch)
-                counts = core_candidate_counts(result, w)
-                limits = (32, 48, 12) if use_compact else (80, 120, 40)
-                saturated = any(size >= limit if use_compact else size > limit for size, limit in zip(counts.values(), limits))
-                if saturated and can_split:
-                    self._check_stop(job)
-                    split_extract(w, sequence, "graph_extraction_capacity_split", minimum, counts)
-                    return
-                result["diagnostics"] = {"candidate_counts": counts, "core_chars": w.end - w.start,
-                    "capacity_saturated": saturated, "at_minimum_window": not can_split}
-                if saturated:
-                    # A full, valid response at the minimum window is usable. Keep all
-                    # validated candidates, disclose density, and never split below policy.
-                    self.storage.event(job["job_id"], "graph_extraction_capacity_saved", "warning")
-            except BuildStopped:
-                raise
-            except GraphError:
-                raise
-            except Exception as exc:
-                self.storage.event(job["job_id"], f"graph_processing_failure:{w.unit_id}:{type(exc).__name__}", "error")
-                raise GraphError("graph_extraction_processing_failed", "抽取结果处理失败，已缓存成功返回的候选。") from exc
-            for entity in result["entities"]:
-                entity["contexts"] = []
-                for mention in entity["mentions"][:2]:
-                    chunk = corpus.get_chunk(mention["chunk_id"])
-                    a, b = max(chunk.start_char, mention["start_char"] - 100), min(chunk.end_char, mention["end_char"] + 150)
-                    entity["contexts"].append({**mention, "start_char": a, "end_char": b, "quote": corpus.document.source.text[a:b]})
-            self.storage.save_unit(job["version"], w.unit_id, "extract", sequence, digest(w.payload(corpus)), result)
-            for kind, count in result["rejected"].items():
-                if count:
-                    self.storage.event(job["job_id"], f"rejected_{kind}:{count}", "warning")
-            local.batches.append(result)
-        def extract_root(item):
-            sequence, window = item
-            local.batches = []
-            extract(window, sequence)
-            return local.batches
+            return batches
 
         self._set_phase(job, "extracting")
-        root_results = self.recovery.map(extract_root, enumerate(windows(corpus)), graph_extraction_concurrency(),
+        results = self.recovery.map(extract, enumerate(windows(corpus)), graph_extraction_concurrency(),
                                     check=lambda: self._check_stop(job), on_error=self.abort.set)
-        batches = [batch for results in root_results for batch in results]
-        self._check_stop(job)
-        resolution_units = self.storage.identity_checkpoints(job["version"])
-        checkpoint_lock = threading.Lock()
-        def checkpoint(unit_id, input_hash, result=None, sequence=0):
-            if result is not None:
-                kind = {"catalog": "cataloging", "link": "linking", "audit": "auditing"}[unit_id.split(":", 1)[0]]
-                self.storage.save_unit(job["version"], unit_id, kind, sequence, input_hash, result)
-                with checkpoint_lock:
-                    resolution_units[unit_id] = {"input_hash": input_hash, "result": result}
-                return
-            self._check_stop(job)
-            with checkpoint_lock:
-                saved = resolution_units.get(unit_id)
-            if saved is not None:
-                if saved["input_hash"] != input_hash:
-                    raise ValueError("resolution_checkpoint_changed")
-                return saved["result"]
-            kind = {"catalog": "cataloging", "link": "linking", "audit": "auditing"}[unit_id.split(":", 1)[0]]
-            self.storage.save_unit(job["version"], unit_id, kind, 0, input_hash, {}, "pending")
-        binding_started = False
-        def catalog_phase(phase):
-            nonlocal binding_started
-            if phase == "linking":
-                binding_started = True
-            self._set_phase(job, phase, 4 if phase == "auditing" and binding_started else PHASE_STAGE[phase])
-        for identity_pass in range(2):
-            try:
-                result = build_catalog(batches, job["version"],
-                    lambda uid, schema, prompt, payload: self._invoke(job, get_model(), uid, schema, prompt, payload,
-                        timeout_retries=0 if schema is MentionBindingBatch and len(payload["mentions"]) > 1 else None),
-                    checkpoint, lambda code: self.storage.event(job["job_id"], code, "warning"),
-                    concurrency=graph_resolution_concurrency(), check=lambda: self._check_stop(job), on_error=self.abort.set,
-                    minimum=graph_min_entity_mentions(), on_phase=catalog_phase,
-                    map_units=self.recovery.map, phase_barrier=self.recovery.barrier)
-                break
-            except PendingUnits:
-                # Audit neighborhoods can depend on earlier decisions. Finish
-                # disjoint neighborhoods first, then reconstruct from paid
-                # checkpoints to retry and unblock the dependent neighborhoods.
-                with self.storage.connect() as db:
-                    failed = db.execute("SELECT round,error_json FROM graph_unit_recovery WHERE version=? AND failed=1", (job["version"],)).fetchall()
-                if identity_pass or not self.recovery.pending or not any(row["round"] == 0 and json.loads(row["error_json"])["retryable"] for row in failed):
-                    raise
-                self.recovery.pending = False
-                self.storage.update_job(job["job_id"], recovery_state="supplementing")
-                self.storage.event(job["job_id"], "graph_supplement_started", "warning")
-        self.storage.update_job(job["job_id"], recovery_state="processing")
-        self.storage.quality_stats(job["version"], result.stats)
-        self.storage.save_identity(job["version"], result)
         self._check_stop(job)
         self._set_phase(job, "materializing")
-        self.storage.materialize(job["version"], result.entities, result.relations)
+        entities, relations = assemble([batch for result in results for batch in result])
+        self.storage.materialize(job["version"], entities, relations)
         self.revisions.apply_to_build(job["version"], source_identity(item))
         with self.lock:
             self._check_stop(job)

@@ -5,9 +5,9 @@ describe('workspace navigation', () => {
     expect(parseRoute(`#/graph/${id}`)).toEqual({ page: 'graph', graphSection: id })
     expect(routeHash({ page: 'graph', graphSection: id })).toBe(`#/graph/${id}`)
   })
-  it('maps the old graph address and unknown graph sections to exploration', () => {
-    expect(routeHash(parseRoute('#/graph'))).toBe('#/graph/explore')
-    expect(routeHash(parseRoute('#/graph/unknown'))).toBe('#/graph/explore')
+  it('opens the default workspace for incomplete or unknown routes', () => {
+    expect(routeHash(parseRoute('#/graph'))).toBe('#/agent')
+    expect(routeHash(parseRoute('#/graph/unknown'))).toBe('#/agent')
     expect(parseRoute('#/unknown').page).toBe('agent')
   })
 })

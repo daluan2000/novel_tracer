@@ -6,6 +6,7 @@ from collections.abc import Callable
 from langchain_core.tools import StructuredTool
 
 from novel_agent.corpus.repository import NovelCorpus
+from novel_agent.corpus.retrieval.models import GraphRetriever
 
 
 def _json(data: object) -> str:
@@ -34,7 +35,7 @@ def _chunk_payload(chunk: object) -> dict[str, object]:
 
 # corpus：当前 Agent 要查询的小说语料库。
 # 返回值：注册给模型和 ToolNode 的工具列表。
-def build_tools(corpus: NovelCorpus, graph_reader=None) -> list[StructuredTool]:
+def build_tools(corpus: NovelCorpus, graph_reader: GraphRetriever | None = None) -> list[StructuredTool]:
     """构造 Researcher 可调用的四个只读工具。
 
     corpus 被闭包捕获，不会暴露给模型；返回值会注册给模型和 ToolNode。
@@ -63,13 +64,16 @@ def build_tools(corpus: NovelCorpus, graph_reader=None) -> list[StructuredTool]:
     # keyword：要在小说标题和正文中查找的关键词。
     # top_k：最多返回多少条结果，默认 3 条，最多 8 条。
     # 返回值：包含命中位置、得分和正文摘要的 JSON 数组字符串。
-    def search_novel(keyword: str, top_k: int = 3) -> str:
-        """在小说中搜索关键词，默认返回 3 条，最多 8 条。"""
+    def search_novel(keyword: str, top_k: int = 3, start_section_id: str | None = None,
+                     end_section_id: str | None = None) -> str:
+        """按名称、别名、关系或事件词检索原文。默认返回 3 条，最多 8 条，可限制章节范围。"""
 
         return _safe_tool(
             lambda: [
                 hit.model_dump()
-                for hit in corpus.search(keyword=keyword, top_k=min(max(top_k, 1), 8))
+                for hit in corpus.search(keyword=keyword, top_k=min(max(top_k, 1), 8),
+                                         start_section_id=start_section_id, end_section_id=end_section_id,
+                                         graph_reader=graph_reader)
             ]
         )
 
@@ -110,13 +114,9 @@ def build_tools(corpus: NovelCorpus, graph_reader=None) -> list[StructuredTool]:
         )
 
     # 包装成 Tool；注册发生在 agent.graph 的 bind_tools 和 ToolNode。
-    tools = [
+    return [
         StructuredTool.from_function(get_book_structure),
         StructuredTool.from_function(search_novel),
         StructuredTool.from_function(read_context),
         StructuredTool.from_function(read_section),
     ]
-    if graph_reader is not None:
-        from novel_agent.agent.graph_tools import build_graph_tools
-        tools.extend(build_graph_tools(graph_reader))
-    return tools

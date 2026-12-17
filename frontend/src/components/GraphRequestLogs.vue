@@ -11,7 +11,7 @@ const builds = ref<GraphBuildLogPage['items']>([]), buildTotal = ref(0), loading
 const states: Record<string, string> = { started: '进行中', completed: '成功', failed: '失败', interrupted: '中断' }
 const buildStates: Record<string, string> = { queued: '排队中', building: '构建中', stopping: '正在停止', completed: '已完成', failed: '构建失败', stopped: '已停止' }
 const dispositions: Record<string, string> = { pending: '待处理', recovered: '已恢复', skipped: '人工跳过' }
-const phases: Record<string, string> = { extracting: '原文抽取', cataloging: '身份目录', linking: '提及绑定', auditing: '身份复核', resolving: '身份消歧' }
+const phases: Record<string, string> = { extracting: '原文抽取' }
 let sequence = 0, buildSequence = 0
 async function load() {
   const current = ++sequence

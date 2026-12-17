@@ -18,10 +18,10 @@ const statusNames: Record<string, string> = {
   lexical_ready: '关键词检索可用',
   building: '正在构建语义索引',
   hybrid_ready: '混合检索可用',
-  degraded: '已回退到关键词检索',
+  degraded: '语义检索暂不可用',
 }
 
-const modeLabel = computed(() => status.value?.active_mode === 'hybrid' ? '混合检索' : '仅关键词检索')
+const modeLabel = computed(() => status.value?.active_mode === 'hybrid' ? '语义检索已启用' : '语义检索未运行')
 const cacheLabel = computed(() => {
   const hit = status.value?.metrics.index_cache_hit
   return hit === null || hit === undefined ? '尚未检查' : hit ? '命中' : '未命中'
@@ -98,7 +98,7 @@ defineExpose({ refresh })
         <ol v-if="status.events.length" class="anomaly-list">
           <li v-for="(event, index) in [...status.events].reverse()" :key="`${event.timestamp}-${event.code}-${index}`" :class="`level-${event.level}`">
             <div><strong>{{ event.message }}</strong><time>{{ formatTime(event.timestamp) }}</time></div>
-            <small>{{ event.code }}<template v-if="event.fallback"> · 已改用关键词检索</template></small>
+            <small>{{ event.code }}<template v-if="event.fallback"> · 其他可用索引仍可检索</template></small>
           </li>
         </ol>
         <p v-else class="no-anomaly">暂无异常记录。</p>

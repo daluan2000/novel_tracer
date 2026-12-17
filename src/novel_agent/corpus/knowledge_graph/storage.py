@@ -3,7 +3,8 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
-from functools import wraps
+from collections import defaultdict
+from functools import lru_cache, wraps
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -11,7 +12,10 @@ from pathlib import Path
 from .models import GraphError
 from .ontology import digest, normalize
 from .journal import JOURNAL_SCHEMA, coverage_summary, refresh_coverage
-from .stages import STAGE_SCHEMA, SKIPPED, PHASE_STAGE, unit_stage
+from .stages import STAGE_SCHEMA, SKIPPED
+
+
+LOCATION_FIELDS = ("chunk_id", "section_order", "start_char", "end_char")
 
 
 def now() -> str:
@@ -40,22 +44,6 @@ PHASE_SCHEMA = """CREATE TABLE graph_phase_timings (
  job_id TEXT NOT NULL REFERENCES graph_jobs(job_id), phase TEXT NOT NULL,
  elapsed_seconds REAL NOT NULL DEFAULT 0, PRIMARY KEY(job_id,phase))"""
 
-IDENTITY_SCHEMA = """
-CREATE TABLE IF NOT EXISTS graph_source_mentions (
- version TEXT NOT NULL REFERENCES graph_versions(version), mention_id TEXT NOT NULL,
- entity_id TEXT, status TEXT NOT NULL CHECK(status IN ('resolved','pending','filtered')),
- section_order INTEGER NOT NULL, start_char INTEGER NOT NULL, payload TEXT NOT NULL,
- PRIMARY KEY(version,mention_id));
-CREATE INDEX IF NOT EXISTS graph_pending_mentions ON graph_source_mentions(version,status,section_order,start_char);
-CREATE TABLE IF NOT EXISTS graph_identity_decisions (
- version TEXT NOT NULL REFERENCES graph_versions(version), decision_id TEXT NOT NULL,
- payload TEXT NOT NULL, PRIMARY KEY(version,decision_id));
-CREATE TABLE IF NOT EXISTS graph_fact_candidates (
- version TEXT NOT NULL REFERENCES graph_versions(version), candidate_id TEXT NOT NULL,
- status TEXT NOT NULL CHECK(status IN ('resolved','pending','filtered')), payload TEXT NOT NULL,
- PRIMARY KEY(version,candidate_id));
-"""
-
 REVISION_SCHEMA = """
 CREATE TABLE IF NOT EXISTS graph_revisions (
  version TEXT PRIMARY KEY REFERENCES graph_versions(version),
@@ -83,8 +71,9 @@ CREATE TABLE graph_unit_recovery (
 CREATE INDEX graph_failed_units ON graph_unit_recovery(version,failed,updated_at);
 """
 
+SCHEMA_VERSION = 9
+
 SCHEMA = """
-BEGIN IMMEDIATE;
 CREATE TABLE graph_versions (
  version TEXT PRIMARY KEY, novel_id TEXT NOT NULL, state TEXT NOT NULL,
  fingerprint TEXT NOT NULL, source_identity TEXT NOT NULL, model_identity TEXT NOT NULL,
@@ -130,9 +119,9 @@ CREATE TABLE graph_mentions (
 CREATE INDEX graph_mention_range ON graph_mentions(version,entity_id,section_order);
 CREATE TABLE graph_relations (
  version TEXT NOT NULL, relation_id TEXT NOT NULL, source_id TEXT NOT NULL, target_id TEXT NOT NULL,
- relation_type TEXT NOT NULL, polarity TEXT NOT NULL, statement_mode TEXT NOT NULL,
- PRIMARY KEY(version,relation_id), CHECK(source_id != target_id),
- UNIQUE(version,source_id,relation_type,target_id,polarity,statement_mode),
+ relation_type TEXT NOT NULL CHECK(relation_type = 'related'),
+ PRIMARY KEY(version,relation_id), CHECK(source_id < target_id),
+ UNIQUE(version,source_id,target_id),
  FOREIGN KEY(version,source_id) REFERENCES graph_entities(version,entity_id),
  FOREIGN KEY(version,target_id) REFERENCES graph_entities(version,entity_id));
 CREATE INDEX graph_sources ON graph_relations(version,source_id);
@@ -148,7 +137,7 @@ CREATE TABLE graph_evidence_spans (
  section_order INTEGER NOT NULL, payload TEXT NOT NULL,
  PRIMARY KEY(version,group_id,span_index),
  FOREIGN KEY(version,group_id) REFERENCES graph_evidence_groups(version,group_id) ON DELETE CASCADE);
-""" + PHASE_SCHEMA + ";\n" + IDENTITY_SCHEMA + REVISION_SCHEMA + RECOVERY_SCHEMA + JOURNAL_SCHEMA + ";\n" + STAGE_SCHEMA + ";\nPRAGMA user_version=7;\nCOMMIT;\n"
+""" + PHASE_SCHEMA + ";\n" + REVISION_SCHEMA + RECOVERY_SCHEMA + JOURNAL_SCHEMA + ";\n" + STAGE_SCHEMA + ";\n"
 
 
 class GraphStorage:
@@ -190,67 +179,8 @@ class GraphStorage:
         with self.connect() as db:
             db.execute("PRAGMA journal_mode=WAL")
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version == 0:
-                db.executescript(SCHEMA)
-            elif version == 1:
-                db.execute("BEGIN IMMEDIATE")
-                db.execute(PHASE_SCHEMA)
-                for statement in IDENTITY_SCHEMA.split(";"):
-                    if statement.strip():
-                        db.execute(statement)
-                db.execute("PRAGMA user_version=3")
-            elif version == 2:
-                db.execute("BEGIN IMMEDIATE")
-                for statement in IDENTITY_SCHEMA.split(";"):
-                    if statement.strip():
-                        db.execute(statement)
-                db.execute("PRAGMA user_version=3")
-            elif version not in {3, 4, 5, 6, 7}:
-                raise GraphError("graph_storage_unavailable", "图谱数据库版本不兼容。", 503)
-            if version in {1, 2, 3}:
-                if not db.in_transaction:
-                    db.execute("BEGIN IMMEDIATE")
-                for statement in REVISION_SCHEMA.split(";"):
-                    if statement.strip():
-                        db.execute(statement)
-                db.execute("PRAGMA user_version=4")
-            if version in {1, 2, 3, 4}:
-                if not db.in_transaction:
-                    db.execute("BEGIN IMMEDIATE")
-                for statement in RECOVERY_SCHEMA.split(";"):
-                    if statement.strip():
-                        db.execute(statement)
-                db.execute("PRAGMA user_version=5")
-                # Legacy requests did not retain provider details. Expose their
-                # pending units without pretending that the lost cause is known.
-                from .recovery import SUMMARIES
-                for unit in db.execute("SELECT u.* FROM graph_units u WHERE status='pending' AND EXISTS "
-                                       "(SELECT 1 FROM graph_attempts a WHERE a.version=u.version AND a.unit_id=u.unit_id AND a.status='failed')").fetchall():
-                    phase = {"extract": "extracting", "cataloging": "cataloging", "linking": "linking", "auditing": "auditing"}.get(unit["kind"], "resolving")
-                    code = "graph_model_request_failed"
-                    db.execute("INSERT INTO graph_unit_recovery(version,unit_id,phase,cycle,failed,error_json,updated_at) VALUES(?,?,?,0,1,?,?)",
-                               (unit["version"], unit["unit_id"], phase,
-                                encode({"code": code, "summary": SUMMARIES[code], "fatal": False, "retryable": True}), now()))
-            if version in {1, 2, 3, 4, 5}:
-                if not db.in_transaction:
-                    db.execute("BEGIN IMMEDIATE")
-                for statement in JOURNAL_SCHEMA.split(";"):
-                    if statement.strip():
-                        db.execute(statement)
-                db.execute("PRAGMA user_version=6")
-            db.execute(STAGE_SCHEMA)
-            for stage_job in db.execute("SELECT job_id,version,phase FROM graph_jobs j WHERE NOT EXISTS (SELECT 1 FROM graph_stage_progress s WHERE s.job_id=j.job_id)").fetchall():
-                reached = max([PHASE_STAGE.get(stage_job["phase"], 0), *[
-                    unit_stage(unit[0]) for unit in db.execute("SELECT unit_id FROM graph_units WHERE version=?", (stage_job["version"],))]])
-                db.execute("INSERT INTO graph_stage_progress VALUES(?,?) ON CONFLICT(job_id) DO UPDATE SET stage=MAX(stage,excluded.stage)", (stage_job["job_id"], reached))
-            db.execute("PRAGMA user_version=7")
-            # Preserve published legacy snapshots without inventing lost merges.
-            previous = {}
-            for row in db.execute("SELECT * FROM graph_versions WHERE state IN ('published','superseded','invalid') ORDER BY COALESCE(published_at,created_at),rowid").fetchall():
-                job = db.execute("SELECT job_id FROM graph_jobs WHERE version=? ORDER BY rowid DESC LIMIT 1", (row["version"],)).fetchone()
-                db.execute("INSERT OR IGNORE INTO graph_revisions(version,parent_version,operation,origin_job_id) VALUES(?,?,'build',?)",
-                           (row["version"], previous.get(row["novel_id"]), job[0] if job else None))
-                previous[row["novel_id"]] = row["version"]
+            if version != SCHEMA_VERSION:
+                self._initialize(db, version)
             if db.execute("PRAGMA quick_check").fetchone()[0] != "ok" or db.execute("PRAGMA foreign_key_check").fetchone():
                 raise GraphError("graph_storage_unavailable", "图谱数据库校验失败。", 503)
             jobs = db.execute("SELECT job_id FROM graph_jobs WHERE status IN ('queued','building','stopping')").fetchall()
@@ -259,7 +189,24 @@ class GraphStorage:
             for job in jobs:
                 db.execute("INSERT INTO graph_events(job_id,code,level,created_at) VALUES(?,?,?,?)", (job[0], "service_interrupted", "warning", now()))
 
+    def _initialize(self, db, version):
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
+        reset = 1 <= version < SCHEMA_VERSION and {"graph_versions", "graph_novels"}.issubset(tables)
+        if not (version == 0 and not tables) and not reset:
+            raise GraphError("graph_storage_unavailable", "图谱数据库版本不兼容。", 503)
+        db.execute("PRAGMA foreign_keys=OFF")
+        db.execute("PRAGMA secure_delete=ON")
+        # SQLite DDL is transactional. An interrupted reset leaves the original or the fresh schema.
+        drops = "".join('DROP TABLE "' + name.replace('"', '""') + '";\n'
+                        for name in sorted(tables) if name.startswith("graph_"))
+        db.executescript("BEGIN IMMEDIATE;\n" + drops + SCHEMA
+                         + f"PRAGMA user_version={SCHEMA_VERSION};\nCOMMIT;")
+        db.execute("PRAGMA foreign_keys=ON")
+        if reset:
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
     def close(self):
+        self._name_index.cache_clear()
         if self.lock_file:
             self.lock_file.close()
             self.lock_file = None
@@ -268,6 +215,47 @@ class GraphStorage:
         with self.connect() as db:
             row = db.execute("SELECT active_version FROM graph_novels WHERE novel_id=?", (novel_id,)).fetchone()
             return row[0] if row else None
+
+    @lru_cache(maxsize=4)
+    def _name_index(self, version):
+        names = defaultdict(list)
+        lengths = defaultdict(set)
+        with self.connect() as db:
+            for row in db.execute("""
+                SELECT normalized_alias, entity_id FROM graph_aliases WHERE version=?
+                ORDER BY normalized_alias, entity_id
+                """, (version,)):
+                name = row["normalized_alias"]
+                if name:
+                    names[name].append(row["entity_id"])
+                    lengths[name[0]].add(len(name))
+        return names, {first: sorted(sizes, reverse=True) for first, sizes in lengths.items()}
+
+    def match_names(self, version, query):
+        names, lengths = self._name_index(version)
+
+        def latin_word_character(char):
+            return char.isascii() and char.isalnum()
+
+        matches = []
+        start = 0
+        while start < len(query) and len(matches) < 8:
+            for length in lengths.get(query[start], ()):
+                end = start + length
+                name = query[start:end]
+                if len(name) != length or name not in names:
+                    continue
+                if ((start > 0 and latin_word_character(query[start - 1]) and latin_word_character(name[0]))
+                        or (end < len(query) and latin_word_character(query[end]) and latin_word_character(name[-1]))):
+                    continue
+                if length == 1 and name != query and not latin_word_character(name):
+                    continue
+                matches.append(tuple(names[name][:3]))
+                start = end
+                break
+            else:
+                start += 1
+        return list(dict.fromkeys(matches))
 
     def job(self, novel_id: str, job_id: str | None = None) -> dict | None:
         with self.connect() as db:
@@ -321,30 +309,6 @@ class GraphStorage:
                 db.execute("UPDATE graph_unit_recovery SET failed=0 WHERE version=? AND unit_id=?", (version, unit_id))
 
     @retry_busy
-    def save_predictions(self, version: str, records):
-        """Save every per-record prediction together before applying a batch."""
-        with self.connect() as db:
-            for unit_id, input_hash, result, sequence in records:
-                db.execute("INSERT OR REPLACE INTO graph_units VALUES(?,?,?,?,?,'completed',?)",
-                           (version, unit_id, "resolve_prediction", sequence, input_hash, encode(result)))
-
-    @retry_busy
-    def prepare_resolution(self, version: str, entity_count: int, identity_count: int) -> dict:
-        """Reserve progress units in one transaction and load resumable decisions."""
-        with self.connect() as db:
-            records = [(version, f"resolve:{i}", "resolve", i, "", "pending", "{}") for i in range(entity_count)]
-            records.extend((version, f"resolve:identity:{i}", "resolve", entity_count + i, "", "pending", "{}")
-                           for i in range(identity_count))
-            db.executemany("INSERT OR IGNORE INTO graph_units VALUES(?,?,?,?,?,?,?)", records)
-            return {row["unit_id"]: {"input_hash": row["input_hash"], "result": SKIPPED if row["status"] == "skipped" else json.loads(row["result_json"])}
-                    for row in db.execute("SELECT unit_id,input_hash,result_json,status FROM graph_units WHERE version=? AND kind IN ('resolve','resolve_batch','resolve_prediction') AND status IN ('completed','skipped')", (version,))}
-
-    def identity_checkpoints(self, version: str) -> dict:
-        with self.connect() as db:
-            return {r["unit_id"]: {"input_hash": r["input_hash"], "result": SKIPPED if r["status"] == "skipped" else json.loads(r["result_json"])}
-                    for r in db.execute("SELECT * FROM graph_units WHERE version=? AND kind IN ('cataloging','linking','auditing') AND status IN ('completed','skipped')", (version,))}
-
-    @retry_busy
     def advance_stage(self, job_id, stage, phase):
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -352,36 +316,12 @@ class GraphStorage:
             db.execute("UPDATE graph_jobs SET phase=?,updated_at=? WHERE job_id=?", (phase, now(), job_id))
 
     @retry_busy
-    def save_identity(self, version: str, result):
-        with self.connect() as db:
-            for table in ("graph_source_mentions", "graph_identity_decisions", "graph_fact_candidates"):
-                db.execute(f"DELETE FROM {table} WHERE version=?", (version,))
-            for binding in result.bindings:
-                mention = result.inventory.mentions[binding["mention_id"]]
-                payload = {**mention, **binding}
-                db.execute("INSERT INTO graph_source_mentions VALUES(?,?,?,?,?,?,?)", (version,
-                    binding["mention_id"], binding["entity_id"], binding["status"],
-                    mention["anchor"]["section_order"], mention["anchor"]["start_char"], encode(payload)))
-            for index, decision in enumerate(result.decisions):
-                db.execute("INSERT INTO graph_identity_decisions VALUES(?,?,?)", (version, str(index), encode(decision)))
-            for fact in result.facts:
-                db.execute("INSERT INTO graph_fact_candidates VALUES(?,?,?,?)", (version, fact["candidate_id"], fact["status"], encode(fact)))
-
     @retry_busy
-    def quality_stats(self, version: str, stats: dict):
-        with self.connect() as db:
-            counts = json.loads(db.execute("SELECT counts_json FROM graph_versions WHERE version=?", (version,)).fetchone()[0])
-            counts["quality_stats"] = stats
-            db.execute("UPDATE graph_versions SET counts_json=? WHERE version=?", (encode(counts), version))
-
-    @retry_busy
-    def split_unit(self, version: str, unit_id: str, children: list[tuple[str, str]], sequence: int, *, min_chars: int = 500, candidate_counts: dict | None = None):
+    def split_unit(self, version: str, unit_id: str, children: list[tuple[str, str]], sequence: int):
         """Persist both halves before requesting either, including across restarts."""
         with self.connect() as db:
-            metadata = {"split_min_chars": min_chars}
-            if candidate_counts is not None:
-                metadata["candidate_counts"] = candidate_counts
-            db.execute("UPDATE graph_units SET status='split',result_json=? WHERE version=? AND unit_id=?", (encode(metadata), version, unit_id))
+            db.execute("UPDATE graph_units SET status='split',result_json='{}' WHERE version=? AND unit_id=?",
+                       (version, unit_id))
             db.execute("UPDATE graph_unit_recovery SET failed=0 WHERE version=? AND unit_id=?", (version, unit_id))
             for child_id, input_hash in children:
                 db.execute("INSERT OR IGNORE INTO graph_units VALUES(?,?,?,?,?,'pending','{}')", (version, child_id, "extract", sequence, input_hash))
@@ -491,21 +431,20 @@ class GraphStorage:
             db.execute(f"DELETE FROM {table} WHERE version=?", (version,))
         for e in entities:
             payload = {"aliases": e["aliases"]}
-            payload.update({key: e[key] for key in ("name_forms", "person_name", "identity_evidence", "description") if key in e})
             db.execute("INSERT INTO graph_entities VALUES(?,?,?,?,?,?,?)", (version, e["id"], e["type"], e["name"], normalize(e["name"]), min(m["section_order"] for m in e["mentions"]), encode(payload)))
             for alias in dict.fromkeys([e["name"], *e["aliases"]]):
                 db.execute("INSERT OR IGNORE INTO graph_aliases VALUES(?,?,?,?)", (version, e["id"], alias, normalize(alias)))
             for mention in e["mentions"]:
-                mid = digest([mention["start_char"], mention["end_char"], e["type"]])
-                db.execute("INSERT OR IGNORE INTO graph_mentions VALUES(?,?,?,?,?,?,?)", (version, mid, e["id"], mention["section_order"], mention["start_char"], mention["end_char"], encode(mention)))
+                mid = digest([e["id"], mention["start_char"], mention["end_char"]])
+                db.execute("INSERT OR IGNORE INTO graph_mentions VALUES(?,?,?,?,?,?,?)", (version, mid, e["id"], mention["section_order"], mention["start_char"], mention["end_char"], encode({key: mention[key] for key in LOCATION_FIELDS})))
         for r in relations:
-            db.execute("INSERT INTO graph_relations VALUES(?,?,?,?,?,?,?)", (version, r["id"], r["source"], r["target"], r["type"], r["polarity"], r["statement_mode"]))
+            db.execute("INSERT INTO graph_relations VALUES(?,?,?,?,?)", (version, r["id"], r["source"], r["target"], r["type"]))
             for group in r["groups"]:
                 evidence_hash = digest(sorted((s["start_char"], s["end_char"]) for s in group))
                 gid = digest([r["id"], evidence_hash])
                 db.execute("INSERT OR IGNORE INTO graph_evidence_groups VALUES(?,?,?,?,?,?)", (version, gid, r["id"], min(s["section_order"] for s in group), max(s["section_order"] for s in group), evidence_hash))
                 for i, span in enumerate(group):
-                    db.execute("INSERT OR IGNORE INTO graph_evidence_spans VALUES(?,?,?,?,?)", (version, gid, i, span["section_order"], encode(span)))
+                    db.execute("INSERT OR IGNORE INTO graph_evidence_spans VALUES(?,?,?,?,?)", (version, gid, i, span["section_order"], encode({key: span[key] for key in LOCATION_FIELDS})))
         counts = json.loads(db.execute("SELECT counts_json FROM graph_versions WHERE version=?", (version,)).fetchone()[0])
         counts.update(entity_count=len(entities), relation_count=len(relations))
         db.execute("UPDATE graph_versions SET counts_json=? WHERE version=?", (encode(counts), version))
@@ -521,8 +460,6 @@ class GraphStorage:
                 return False
             if not db.execute("SELECT 1 FROM graph_versions WHERE novel_id=? AND version=? AND state='staging'", (novel_id, version)).fetchone():
                 raise ValueError("graph_version_not_staging")
-            if db.execute("SELECT 1 FROM graph_units WHERE version=? AND status NOT IN ('completed','split','skipped') LIMIT 1", (version,)).fetchone():
-                raise ValueError("graph_units_incomplete")
             if db.execute("SELECT 1 FROM graph_units u WHERE version=? AND status='skipped' AND NOT EXISTS "
                           "(SELECT 1 FROM graph_unit_decisions d WHERE d.version=u.version AND d.unit_id=u.unit_id AND d.input_hash=u.input_hash AND d.action='skip' "
                           "AND d.decision_id=(SELECT MAX(x.decision_id) FROM graph_unit_decisions x WHERE x.version=u.version AND x.unit_id=u.unit_id)) LIMIT 1", (version,)).fetchone():
@@ -530,8 +467,6 @@ class GraphStorage:
             refresh_coverage(db, version)
             if db.execute("PRAGMA foreign_key_check").fetchone():
                 raise ValueError("graph_foreign_key_failed")
-            if db.execute("SELECT 1 FROM graph_source_mentions m WHERE m.version=? AND m.status='resolved' AND NOT EXISTS (SELECT 1 FROM graph_entities e WHERE e.version=m.version AND e.entity_id=m.entity_id) LIMIT 1", (version,)).fetchone():
-                raise ValueError("graph_identity_binding_invalid")
             missing = db.execute("SELECT 1 FROM graph_relations r WHERE version=? AND NOT EXISTS (SELECT 1 FROM graph_evidence_groups g WHERE g.version=r.version AND g.relation_id=r.relation_id) LIMIT 1", (version,)).fetchone()
             if missing:
                 raise ValueError("graph_evidence_missing")

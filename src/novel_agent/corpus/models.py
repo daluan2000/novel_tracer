@@ -86,3 +86,4 @@ class SearchHit(BaseModel):
     score: float
     matched_terms: list[str]
     snippet: str
+    sources: list[Literal["keyword", "vector", "graph"]] = Field(default_factory=list)
