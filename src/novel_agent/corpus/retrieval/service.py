@@ -4,9 +4,10 @@ import hashlib
 import json
 import logging
 import re
+import sqlite3
 import threading
 import time
-from collections import OrderedDict, Counter
+from collections import OrderedDict, Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -15,13 +16,15 @@ import jieba
 import numpy as np
 from rank_bm25 import BM25Okapi
 
+from novel_agent.corpus.knowledge_graph.models import GraphError
 from novel_agent.corpus.models import NovelDocument, SearchHit
-from novel_agent.corpus.retrieval.models import EmbeddingProvider, RetrievalPassage
+from novel_agent.corpus.retrieval.models import EmbeddingProvider, GraphLocation, GraphRetriever, RetrievalPassage
 from novel_agent.corpus.retrieval.passages import build_retrieval_passages
 
 INDEX_VERSION = "hybrid-v1"
 LEXICAL_CANDIDATES = 30
 DENSE_CANDIDATES = 30
+GRAPH_CANDIDATES = 30
 RRF_K = 60
 EMBEDDING_BATCH_SIZE = 10
 QUERY_CACHE_SIZE = 128
@@ -69,11 +72,14 @@ def _is_timeout_error(error: BaseException) -> bool:
 
 
 class RetrievalService:
-    """Passage-level BM25 and dense retrieval with safe lexical fallback."""
+    """Fuse keyword, dense and graph candidates on the same passages."""
 
     def __init__(self, document: NovelDocument):
         self.document = document
         self.passages = build_retrieval_passages(document)
+        self._chunk_passages = defaultdict(list)
+        for index, passage in enumerate(self.passages):
+            self._chunk_passages[passage.parent_chunk_id].append(index)
         tokenized = [_tokens(passage.text + " " + (passage.section_title or "")) for passage in self.passages]
         self._token_sets = [set(tokens) for tokens in tokenized]
         self._bm25 = BM25Okapi(tokenized)
@@ -187,7 +193,7 @@ class RetrievalService:
                 self._record_event(
                     level="warning",
                     code="embedding_not_configured",
-                    message="未配置语义编码模型或访问凭据，已改用关键词检索。",
+                    message="未配置语义编码模型或访问凭据，语义检索不可用。",
                     operation="index_build",
                     fallback="bm25",
                 )
@@ -216,7 +222,7 @@ class RetrievalService:
             self._record_event(
                 level="info",
                 code="embedding_disabled",
-                message="已关闭语义检索，当前仅使用关键词检索。",
+                message="已关闭语义检索，当前将使用其他可用检索方式。",
                 operation="configuration",
             )
 
@@ -243,7 +249,7 @@ class RetrievalService:
                 self._record_event(
                     level="error",
                     code="embedding_build_failed",
-                    message="语义索引构建失败，已改用关键词检索。",
+                    message="语义索引构建失败，其他可用索引仍可检索。",
                     operation="index_build",
                     fallback="bm25",
                 )
@@ -525,7 +531,7 @@ class RetrievalService:
                 self._record_event(
                     level="error",
                     code="embedding_dimension_mismatch",
-                    message="查询向量与语义索引的维度不一致，本次已改用关键词检索。",
+                    message="查询向量与语义索引的维度不一致，本次已使用其他可用检索方式。",
                     operation="query",
                     fallback="bm25",
                 )
@@ -561,14 +567,45 @@ class RetrievalService:
                 level="error",
                 code="embedding_timeout" if timed_out else "embedding_query_failed",
                 message=(
-                    "查询文本编码超时，本次已改用关键词检索。"
+                    "查询文本编码超时，本次已使用其他可用检索方式。"
                     if timed_out
-                    else "查询文本编码失败，本次已改用关键词检索。"
+                    else "查询文本编码失败，本次已使用其他可用检索方式。"
                 ),
                 operation="query",
                 fallback="bm25",
             )
             return []
+
+    def _graph_ranking(
+        self, query: str, graph_reader: GraphRetriever | None, allowed_section_ids: set[str] | None
+    ) -> dict[int, GraphLocation]:
+        if graph_reader is None:
+            return {}
+        sections = allowed_section_ids
+        if sections is None:
+            sections = {section.section_id for section in self.document.sections}
+        try:
+            anchors = graph_reader.retrieval_locations(query, sections)
+        except (GraphError, sqlite3.Error, KeyError, ValueError):
+            self._record_event(level="warning", code="graph_query_failed",
+                               message="图检索暂不可用，本次已使用其他可用检索方式。", operation="query")
+            return {}
+
+        ranked = {}
+        for anchor in anchors:
+            overlaps = {}
+            for index in self._chunk_passages.get(anchor.chunk_id, ()):
+                passage = self.passages[index]
+                if passage.section_id in sections:
+                    overlap = min(anchor.end_char, passage.end_char) - max(anchor.start_char, passage.start_char)
+                    if overlap > 0:
+                        overlaps[index] = overlap
+            if overlaps:
+                best = max(overlaps, key=overlaps.__getitem__)
+                ranked.setdefault(best, anchor)
+                if len(ranked) >= GRAPH_CANDIDATES:
+                    break
+        return ranked
 
     @staticmethod
     def _rrf(*rankings: list[int]) -> dict[int, float]:
@@ -579,15 +616,17 @@ class RetrievalService:
         return scores
 
     @staticmethod
-    def _snippet(passage: RetrievalPassage, terms: list[str], maximum: int = 600) -> str:
+    def _snippet(passage: RetrievalPassage, terms: list[str], anchor: GraphLocation | None = None, maximum: int = 600) -> str:
         text = passage.text.strip()
         if len(text) <= maximum:
             return text
         folded = text.casefold()
         positions = [folded.find(term) for term in terms if folded.find(term) >= 0]
+        if anchor is not None:
+            positions = [max(0, anchor.start_char - passage.start_char)]
         if not positions:
             return text[:maximum].rstrip()
-        start = max(0, min(positions) - 120)
+        start = min(len(text) - maximum, max(0, min(positions) - 120))
         return text[start : start + maximum].strip()
 
     def search(
@@ -595,6 +634,7 @@ class RetrievalService:
         query: str,
         top_k: int,
         allowed_section_ids: set[str] | None = None,
+        graph_reader: GraphRetriever | None = None,
     ) -> list[SearchHit]:
         terms = _query_terms(query)
         if not terms:
@@ -610,13 +650,13 @@ class RetrievalService:
                 self._metrics["fallback_count"] += 1
             if status == "building":
                 code = "embedding_index_building"
-                message = "语义索引仍在构建，本次先使用关键词检索。"
+                message = "语义索引仍在构建，本次将使用其他可用检索方式。"
             else:
                 code = "bm25_fallback"
                 message = (
-                    "语义编码模型未配置，本次使用关键词检索。"
+                    "语义编码模型未配置，本次已使用其他可用检索方式。"
                     if error_code == "embedding_not_configured"
-                    else "语义索引暂不可用，本次使用关键词检索。"
+                    else "语义索引暂不可用，本次已使用其他可用检索方式。"
                 )
             self._record_event(
                 level="warning",
@@ -625,7 +665,9 @@ class RetrievalService:
                 operation="query",
                 fallback="bm25",
             )
-        fused = self._rrf(lexical, dense)
+        graph = self._graph_ranking(query, graph_reader, allowed_section_ids)
+        rankings = {"keyword": set(lexical), "vector": set(dense), "graph": graph}
+        fused = self._rrf(lexical, dense, list(graph))
         ordered = sorted(
             fused,
             key=lambda index: (-fused[index], self.passages[index].start_char, self.passages[index].passage_id),
@@ -663,7 +705,8 @@ class RetrievalService:
                     end_line=passage.end_line,
                     score=round(fused[index] * 1000.0, 6),
                     matched_terms=matched,
-                    snippet=self._snippet(passage, matched or terms),
+                    snippet=self._snippet(passage, matched or terms, graph.get(index)),
+                    sources=[name for name, ranking in rankings.items() if index in ranking],
                 )
             )
         return hits

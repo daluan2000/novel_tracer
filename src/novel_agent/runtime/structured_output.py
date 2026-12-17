@@ -69,6 +69,7 @@ _VALIDATION_HINTS = {
     "missing": "补齐必填字段",
     "extra_forbidden": "删除 Schema 未声明的字段",
     "literal_error": "只使用工具 Schema 列出的枚举值",
+    "enum": "只使用工具 Schema 列出的枚举值",
     "string_type": "使用字符串",
     "list_type": "使用数组，没有内容用 []",
     "int_type": "使用整数",

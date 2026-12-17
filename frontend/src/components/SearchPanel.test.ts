@@ -31,7 +31,7 @@ describe('SearchPanel', () => {
     })
     vi.mocked(api.search).mockResolvedValue([{
       chunk_id: 'chunk-1', section_id: 'section-1', section_title: '第一章',
-      start_line: 1, end_line: 5, score: 8, matched_terms: ['人物'], snippet: '人物在这里。',
+      start_line: 1, end_line: 5, score: 8, matched_terms: ['人物'], snippet: '人物在这里。', sources: ['keyword', 'vector', 'graph'],
     }])
     vi.mocked(api.context).mockResolvedValue([{
       chunk_id: 'chunk-1', section_id: 'section-1', section_title: '第一章',
@@ -68,6 +68,7 @@ describe('SearchPanel', () => {
       endChapterId: undefined,
     })
     expect(wrapper.text()).toContain('人物在这里。')
+    expect(wrapper.get('.result-meta').findAll('span').slice(-3).map(label => label.text())).toEqual(['关键词', '向量', '图谱'])
     expect(wrapper.text()).toContain('搜索范围：全书')
     expect(wrapper.text()).toContain('章节 1 · 第一章 起点')
     await wrapper.findAll('button').find(item => item.text() === '检索状态与用量')!.trigger('click')

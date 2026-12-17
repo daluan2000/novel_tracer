@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 
 from novel_agent.corpus.knowledge_graph.models import BuildRequest, GraphError, MergeEntitiesRequest, RevisionRequest, SkipUnitsRequest
 
-GraphPhase = Literal["extracting", "cataloging", "linking", "auditing", "resolving", "materializing", "publishing"]
+GraphPhase = Literal["extracting", "materializing", "publishing"]
 
 
 def graph_router(service):
@@ -70,7 +70,7 @@ def graph_router(service):
     @router.get("/requests")
     def requests(novel_id: str, job_id: str | None = None,
                  status: Literal["started", "completed", "failed", "interrupted"] | None = None,
-                 phase: Literal["extracting", "cataloging", "linking", "auditing", "resolving"] | None = None,
+                 phase: Literal["extracting"] | None = None,
                  unit_id: str | None = Query(None, max_length=150), error_code: str | None = Query(None, max_length=150),
                  started_after: datetime | None = None, started_before: datetime | None = None,
                  offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=100)):

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 import threading
 from collections import Counter
 
@@ -10,14 +9,13 @@ from langchain_core.messages import AIMessage
 
 from test_graph_recovery import ProviderError, app_with_model, source
 from test_knowledge_graph import upload, wait_job
-from novel_agent.corpus.knowledge_graph.storage import GraphStorage, SCHEMA, JOURNAL_SCHEMA
 from novel_agent.corpus.knowledge_graph.journal import covered_characters
 
 
 def failed_fixture(tmp_path, monkeypatch):
     calls, broken = Counter(), [True]
     def request(schema, payload):
-        core = payload['spans'][0]['text']
+        core = payload['segments'][0]['text']
         calls[core] += 1
         if '批次0' in core and broken[0]:
             error = ProviderError(400, 'data_inspection_failed')
@@ -39,7 +37,7 @@ def test_request_snapshots_history_filters_and_scope(tmp_path, monkeypatch):
         detail = client.get(base + '/requests/' + failed['attempt_id']).json()
         assert detail['content_origin'] == 'captured' and detail['can_skip']
         assert '批次0' in detail['request']['messages'][1]['content']
-        assert detail['request']['tools'][0]['function']['name'] == 'ExtractionBatch'
+        assert detail['request']['tools'][0]['function']['name'] == 'IndexBatch'
         assert detail['error']['provider_message'].startswith('Input data')
         assert 'test-key' not in json.dumps(detail)
         assert detail['response'] is None
@@ -107,7 +105,7 @@ def test_skip_undo_publish_and_history_preserve_partial_coverage(tmp_path, monke
         assert client.get(base + '/requests', params={'job_id': failed['job_id']}).json()['total'] == 3
 
 
-def test_legacy_reconstruction_is_labelled_and_hash_checked(tmp_path, monkeypatch):
+def test_missing_request_snapshot_reconstruction_is_labelled_and_hash_checked(tmp_path, monkeypatch):
     app, _, _ = failed_fixture(tmp_path, monkeypatch)
     with TestClient(app) as client:
         novel = upload(client, source(2)); base = f'/api/novels/{novel}/graph'
@@ -197,7 +195,7 @@ def test_running_request_has_snapshot_and_stop_keeps_returned_output(tmp_path, m
         assert client.get(base + '/requests/' + row['attempt_id']).json()['response']['content'] == 'returned after stop'
 
 
-def test_identity_stage_and_unapproved_skips_cannot_bypass_publication(tmp_path, monkeypatch):
+def test_later_stage_and_unapproved_skips_cannot_bypass_publication(tmp_path, monkeypatch):
     app, _, _ = failed_fixture(tmp_path, monkeypatch)
     with TestClient(app) as client:
         novel = upload(client, source(2)); base = f'/api/novels/{novel}/graph'
@@ -205,7 +203,7 @@ def test_identity_stage_and_unapproved_skips_cannot_bypass_publication(tmp_path,
         failed = client.get(base + '/requests?status=failed').json()['items'][0]
         payload = {'graph_version': job['graph_version'], 'unit_ids': [failed['unit_id']]}
         with app.state.knowledge_graph.storage.connect() as db:
-            db.execute("UPDATE graph_jobs SET phase='auditing' WHERE job_id=?", (job['job_id'],))
+            db.execute("UPDATE graph_jobs SET phase='materializing' WHERE job_id=?", (job['job_id'],))
         assert client.post(base + f'/builds/{job["job_id"]}/skips', json=payload).status_code == 409
         with app.state.knowledge_graph.storage.connect() as db:
             db.execute("UPDATE graph_jobs SET phase='extracting' WHERE job_id=?", (job['job_id'],))
@@ -216,23 +214,6 @@ def test_identity_stage_and_unapproved_skips_cannot_bypass_publication(tmp_path,
         assert failure['job']['error_code'] == 'graph_skip_conflict' and not failure['available']
 
 
-def test_schema_five_upgrade_keeps_checkpoints_and_attempts_without_inventing_snapshots(tmp_path):
-    storage = GraphStorage(tmp_path); storage.root.mkdir()
-    with sqlite3.connect(storage.path) as db:
-        db.executescript(SCHEMA.replace(JOURNAL_SCHEMA, '').replace('user_version=7', 'user_version=5'))
-        db.execute("INSERT INTO graph_versions(version,novel_id,state,fingerprint,source_identity,model_identity,created_at) VALUES('v','n','staging','f','{}','{}','2026-11-29')")
-        db.execute("INSERT INTO graph_jobs(job_id,novel_id,version,status,created_at,updated_at) VALUES('j','n','v','failed','2026-11-29','2026-11-29')")
-        db.execute("INSERT INTO graph_units VALUES('v','extract:0:0','extract',0,'h','completed','{\"cached\":true}')")
-        db.execute("INSERT INTO graph_attempts(attempt_id,version,unit_id,status) VALUES('a','v','extract:0:0','completed')")
-    storage.open()
-    try:
-        with storage.connect() as db:
-            assert db.execute('PRAGMA user_version').fetchone()[0] == 7
-            assert db.execute('SELECT COUNT(*) FROM graph_attempts').fetchone()[0] == 1
-            assert db.execute('SELECT COUNT(*) FROM graph_attempt_content').fetchone()[0] == 0
-        assert storage.unit('v', 'extract:0:0')['result'] == {'cached': True}
-    finally:
-        storage.close()
 
 
 def test_skip_character_counts_merge_overlapping_core_ranges():

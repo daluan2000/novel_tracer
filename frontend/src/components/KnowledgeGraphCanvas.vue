@@ -19,7 +19,7 @@ const nodeName = (id: string) => props.result.nodes.find(node => node.id === id)
 const relationText = computed(() => {
   const edge = inspectedEdge.value
   if (!edge) return ''
-  return `${edge.polarity === 'denied' ? '否认 · ' : ''}${props.labels[edge.type] || edge.type}${edge.statement_mode === 'character_claim' ? '（人物说法）' : ''} · ${edge.evidence_total} 组原文依据`
+  return `${props.labels[edge.type] || edge.type} · ${edge.evidence_total} 组原文依据`
 })
 let cy: Core | undefined
 let disposed = false
@@ -112,8 +112,8 @@ function update(reset = false) {
         classes: n.id === props.rootId ? 'root' : '', position: positions.get(n.id) || { x: 0, y: 0 } }
     }),
     ...props.result.edges.map(e => ({ group: 'edges' as const, data: { id: e.id, source: e.source, target: e.target,
-      label: `${e.polarity === 'denied' ? '否认 · ' : ''}${props.labels[e.type] || e.type}${e.statement_mode === 'character_claim' ? '\n（人物说法）' : ''}`,
-      arrow: props.symmetric.includes(e.type) ? 'none' : 'triangle' }, classes: e.polarity === 'denied' ? 'denied' : '' })),
+      label: `${props.labels[e.type] || e.type}`,
+      arrow: props.symmetric.includes(e.type) ? 'none' : 'triangle' } })),
   ])
   cy.endBatch()
   if (reset || lastKey !== key) arrange()
@@ -138,7 +138,6 @@ onMounted(async () => {
         'text-border-width': 1, 'text-border-color': '#e5e9ec', 'text-border-opacity': 1, 'text-rotation': 'none', 'text-margin-y': -8, 'overlay-opacity': 0, 'text-events': 'yes' } },
       { selector: 'edge.hide-label', style: { 'text-opacity': 0 } },
       { selector: '.faded', style: { opacity: 0.12 } },
-      { selector: 'edge.denied', style: { 'line-style': 'dashed', 'line-color': '#ba7566', 'target-arrow-color': '#ba7566', color: '#a35c4e' } },
       { selector: 'edge.active, edge.hovered', style: { width: 2.5, 'line-color': '#39715b', 'target-arrow-color': '#39715b', color: '#214c39', 'text-border-color': '#bfd1c6', 'text-opacity': 1, 'font-size': 16, 'text-margin-y': -14, opacity: 1, 'z-index': 100, 'z-index-compare': 'manual' } },
       { selector: 'node:selected', style: { 'border-width': 3 } },
     ]

@@ -1,17 +1,14 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 from collections import Counter
 from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
-from novel_agent.corpus.knowledge_graph.recovery import PhaseRecovery, RequestFailure, PendingUnits, classify
-from novel_agent.corpus.knowledge_graph.catalog import build_catalog
-from novel_agent.corpus.knowledge_graph.models import GraphError
-from novel_agent.corpus.knowledge_graph.storage import GraphStorage, JOURNAL_SCHEMA, RECOVERY_SCHEMA, SCHEMA
+from novel_agent.corpus.knowledge_graph.recovery import classify
+from novel_agent.corpus.knowledge_graph.storage import GraphStorage
 from novel_agent.web.app import create_app
 from test_graph_concurrency import FunctionModel
 from test_knowledge_graph import upload, wait_job
@@ -40,7 +37,7 @@ def app_with_model(tmp_path, monkeypatch, function):
 def test_fixed_rejection_finishes_other_units_and_resume_reuses_them(tmp_path, monkeypatch):
     calls, broken = Counter(), [True]
     def request(schema, payload):
-        core = payload['spans'][0]['text']
+        core = payload['segments'][0]['text']
         calls[core] += 1
         if '批次0' in core and broken[0]:
             raise ProviderError(400, 'data_inspection_failed')
@@ -75,7 +72,7 @@ def test_fixed_rejection_finishes_other_units_and_resume_reuses_them(tmp_path, m
 def test_unknown_request_recovers_only_after_other_units(tmp_path, monkeypatch):
     calls = []
     def request(schema, payload):
-        core = payload['spans'][0]['text']
+        core = payload['segments'][0]['text']
         calls.append(core)
         if '批次0' in core and sum('批次0' in value for value in calls) == 1:
             raise RuntimeError('provider-secret')
@@ -152,56 +149,3 @@ def test_provider_error_classification_is_safe(status, code, expected, fatal, mo
     details = classify(error)
     assert details['code'] == expected and details['fatal'] == fatal
     assert details['request_id'] is None and 'secret' not in json.dumps(details)
-
-
-def test_v4_migration_preserves_units_and_unknown_legacy_errors(tmp_path):
-    storage = GraphStorage(tmp_path)
-    storage.root.mkdir()
-    with sqlite3.connect(storage.path) as db:
-        db.executescript(SCHEMA.replace(JOURNAL_SCHEMA, "").replace(RECOVERY_SCHEMA, '').replace('user_version=7', 'user_version=4'))
-        db.execute("INSERT INTO graph_versions(version,novel_id,state,fingerprint,source_identity,model_identity,created_at) VALUES('v','n','published','f','{}','{}','2026-11-29')")
-        db.execute("INSERT INTO graph_novels VALUES('n','v')")
-        db.execute("INSERT INTO graph_jobs(job_id,novel_id,version,status,created_at,updated_at) VALUES('j','n','v','failed','2026-11-29','2026-11-29')")
-        db.execute("INSERT INTO graph_units VALUES('v','extract:0:0','extract',0,'h','completed','{\"saved\":true}')")
-        db.execute("INSERT INTO graph_units VALUES('v','extract:1:0','extract',1,'h','pending','{}')")
-        db.execute("INSERT INTO graph_attempts(attempt_id,version,unit_id,status,error_code) VALUES('a','v','extract:1:0','failed','model_request_failed')")
-    storage.open()
-    try:
-        with storage.connect() as db:
-            assert db.execute('PRAGMA user_version').fetchone()[0] == 7
-            assert db.execute('SELECT COUNT(*) FROM graph_unit_recovery').fetchone()[0] == 1
-        assert storage.unit('v', 'extract:0:0')['result'] == {'saved': True}
-        assert storage.failures('v')['items'][0]['error']['summary'] == '模型请求失败，具体原因未知。'
-        with pytest.raises(GraphError, match='存在未完成批次'):
-            storage.publish('n', 'v', 'j')
-        assert storage.active('n') == 'v'
-    finally:
-        storage.close()
-
-
-def test_audit_failure_finishes_independent_neighborhoods_before_barrier():
-    from test_graph_quality import Checkpoints, batch, entity
-    from test_identity_catalog import response
-    names = ['林黛玉', '贾宝玉', '薛宝钗', '王熙凤', '史湘云', '贾迎春']
-    identities = [(name, [name, name[1:]]) for name in names]
-    values = [batch(f'u{i}', [entity(name, i * 100)])
-              for i, name in enumerate(name for _, forms in identities for name in forms)]
-    calls, phases, records = [], [], Checkpoints()
-    first_failed = []
-    def invoke(uid, schema, prompt, payload):
-        calls.append(uid)
-        if uid.startswith('catalog:'):
-            return response(payload, [(name, [name]) for name in names])
-        if not first_failed:
-            first_failed.append(uid)
-        if uid == first_failed[0]:
-            raise RequestFailure(classify(RuntimeError()), uid)
-        return response(payload, identities)
-    storage = SimpleNamespace(update_job=lambda *args, **kwargs: None, event=lambda *args: None)
-    recovery = PhaseRecovery(SimpleNamespace(storage=storage), {'job_id': 'j'})
-    with pytest.raises(PendingUnits):
-        build_catalog(values, 'v', invoke, records, lambda _: None, concurrency=2,
-                      on_phase=phases.append, map_units=recovery.map, phase_barrier=recovery.barrier)
-    assert sum(uid.startswith('audit:') for uid in calls) == len(names)
-    assert len([uid for uid in records.records if uid.startswith('audit:')]) == len(names) - 1
-    assert phases[-1] == 'auditing' and 'linking' not in phases

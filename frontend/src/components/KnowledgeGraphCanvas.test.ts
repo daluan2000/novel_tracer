@@ -22,7 +22,7 @@ vi.mock('cytoscape', async importOriginal => {
 const result: GraphResult = {
   graph_version: 'v1', truncated: false, truncation_reason: null, search_complete: true, paths: [],
   nodes: Array.from({ length: 30 }, (_, i) => ({ id: `n${i}`, name: i ? `人物${i}` : '祥子', type: 'person', aliases: [] })),
-  edges: Array.from({ length: 29 }, (_, i) => ({ id: `e${i}`, source: 'n0', target: `n${i + 1}`, type: 'friend', polarity: 'affirmed', statement_mode: 'narration', evidence_total: 3, evidence_groups: [] })),
+  edges: Array.from({ length: 29 }, (_, i) => ({ id: `e${i}`, source: 'n0', target: `n${i + 1}`, type: 'friend', evidence_total: 3, evidence_groups: [] })),
 }
 
 async function mountCanvas() {

@@ -62,6 +62,7 @@ export interface SearchHit {
   score: number
   matched_terms: string[]
   snippet: string
+  sources?: Array<'keyword' | 'vector' | 'graph'>
 }
 
 export interface RetrievalStatus {

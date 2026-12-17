@@ -40,22 +40,24 @@ def main():
             db.execute("INSERT INTO graph_versions(version,novel_id,state,fingerprint,source_identity,model_identity,created_at) VALUES('v','n','staging','f','{}','{}',?)", (now(),))
             db.execute("INSERT INTO graph_jobs(job_id,novel_id,version,status,created_at,updated_at) VALUES('j','n','v','building',?,?)", (now(), now()))
         entities = [{"id": f"n{i:05d}", "name": f"人物{i:05d}", "type": "person", "aliases": [f"别名{i:05d}"],
-                     "mentions": [{**span, "start_char": i * 10, "end_char": i * 10 + 5}]} for i in range(10000)]
+                     "mentions": [span]} for i in range(10000)]
         # Storage/query load fixture only: synthetic evidence is not an extraction quality fixture.
         relations = []
         for i in range(10000):
             for step in (1, 3, 7, 17, 43):
                 target = (i + step) % 9000 if i < 9000 else 9000 + (i - 9000 + step) % 1000
                 relations.append({"id": f"r{i:05d}_{step}", "source": f"n{i:05d}", "target": f"n{target:05d}",
-                    "type": "knows", "polarity": "affirmed", "statement_mode": "narration", "groups": [[span]]})
+                    "type": "knows", "groups": [[span]]})
         relations[:1000] = [{"id": f"hub{i}", "source": "n00000", "target": f"n{i + 5000:05d}",
-            "type": "knows", "polarity": "affirmed", "statement_mode": "narration", "groups": [[span]]} for i in range(1000)]
+            "type": "knows", "groups": [[span]]} for i in range(1000)]
         storage.materialize("v", entities, relations)
         storage.publish("n", "v", "j")
         reader = GraphReadSession(storage, corpus, "n", "v")
         results = {}
         for name, query in {
             "entity_search": lambda i: reader.search(f"人物{i:05d}"),
+            "graph_retrieval": lambda i: {"search_complete": True, "truncation_reason": None,
+                "locations": reader.retrieval_locations(f"别名{i:05d}", {chunk.section_id})},
             "one_hop": lambda i: reader.neighbors(f"n{i:05d}"),
             "high_degree_one_hop": lambda i: reader.neighbors("n00000"),
             "three_hop": lambda i: reader.paths(f"n{i:05d}", f"n{(i + 61) % 10000:05d}"),

@@ -5,7 +5,7 @@ import type { GraphEventPage } from '../graphTypes'
 
 const props = defineProps<{ novelId: string; jobId: string; phase: string; active: boolean; revision: string; label: (code: string) => string }>()
 const page = ref<GraphEventPage | null>(null), level = ref(''), offset = ref(0), error = ref(''), loading = ref(false)
-const phases: Record<string, string> = { extracting: '原文抽取', cataloging: '身份目录', linking: '提及绑定', auditing: '身份复核', resolving: '身份消歧', materializing: '保存图谱', publishing: '发布版本' }
+const phases: Record<string, string> = { extracting: '原文抽取', materializing: '保存图谱', publishing: '发布版本' }
 let sequence = 0
 watch(() => [props.novelId, props.jobId, props.phase, level.value], () => { sequence++; offset.value = 0; page.value = null; error.value = '' })
 async function load() {

@@ -30,7 +30,7 @@ describe('graph stage logs', () => {
     vi.mocked(graphApi.events).mockReturnValueOnce(new Promise(done => { resolve = done }))
       .mockResolvedValue({ ...page, total: 0, items: [] })
     const wrapper = mount(GraphStageLogs, { props })
-    await wrapper.setProps({ phase: 'linking' }); await flushPromises()
+    await wrapper.setProps({ phase: 'materializing' }); await flushPromises()
     resolve(page); await flushPromises()
     expect(wrapper.text()).not.toContain('图谱保存失败')
     expect(wrapper.text()).toContain('暂无符合条件的阶段日志')

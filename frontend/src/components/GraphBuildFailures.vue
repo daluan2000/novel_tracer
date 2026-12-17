@@ -10,7 +10,7 @@ const emit = defineEmits<{ changed: []; history: [unit: string] }>()
 const page = ref<GraphFailurePage | null>(null), offset = ref(0), loading = ref(false), error = ref('')
 const showSkipped = ref(false), selected = ref(new Set<string>()), busy = ref(false), attemptId = ref('')
 const preview = ref<GraphSkipPreview | null>(null), decision = ref<GraphSkipRequest | null>(null), reason = ref(''), success = ref('')
-const phases: Record<string, string> = { extracting: '原文抽取', cataloging: '身份目录', linking: '提及绑定', auditing: '身份复核', resolving: '身份消歧', materializing: '保存图谱', publishing: '发布版本' }
+const phases: Record<string, string> = { extracting: '原文抽取', materializing: '保存图谱', publishing: '发布版本' }
 let sequence = 0, decisionSequence = 0
 const identity = computed(() => `${props.novelId}/${props.job?.job_id || ''}`)
 watch(identity, () => { sequence++; decisionSequence++; busy.value = false; offset.value = 0; page.value = null; error.value = ''; loading.value = false; selected.value = new Set(); attemptId.value = ''; preview.value = null; success.value = '' })

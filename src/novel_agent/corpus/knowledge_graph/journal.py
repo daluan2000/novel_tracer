@@ -137,7 +137,7 @@ class RequestJournal:
     @staticmethod
     def _summary(row):
         details = json.loads(row["details_json"]) if row["details_json"] else {}
-        phase = {"extract": "extracting", "catalog": "cataloging", "link": "linking", "audit": "auditing"}.get(row["unit_id"].split(":")[0], "resolving")
+        phase = unit_phase(row["unit_id"])
         status = row["unit_status"]
         disposition = "skipped" if status == "skipped" else "recovered" if status in {"completed", "split", "extracted"} else "pending"
         return {"attempt_id": row["attempt_id"], "job_id": row["job_id"], "graph_version": row["version"],
@@ -164,7 +164,7 @@ class RequestJournal:
                 clauses.append(column + "=?")
                 params.append(value)
         if phase:
-            prefix = {"extracting": "extract:", "cataloging": "catalog:", "linking": "link:", "auditing": "audit:", "resolving": "resolve:"}[phase]
+            prefix = "extract:"
             clauses.append("a.unit_id LIKE ?")
             params.append(prefix + "%")
         for operator, value in [(">=", started_after), ("<=", started_before)]:

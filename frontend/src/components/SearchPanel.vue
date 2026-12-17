@@ -6,6 +6,8 @@ import RetrievalObservability from './RetrievalObservability.vue'
 import InspectorPane from './InspectorPane.vue'
 import PanelDrawer from './PanelDrawer.vue'
 
+const sourceLabels = { keyword: '关键词', vector: '向量', graph: '图谱' }
+
 const props = withDefaults(defineProps<{ novel: NovelInfo; retrievalRevision?: number; active?: boolean }>(), { active: true })
 const query = ref('')
 const topK = ref(5)
@@ -141,7 +143,7 @@ function closeContext() { openChunk.value = null; contextGeneration++; contextBu
   <section class="workspace-panel search-panel">
     <form class="search-form" @submit.prevent="search">
       <div class="search-primary-row">
-        <label class="field grow"><span>关键词（多个词用空格分隔）</span><input v-model="query" placeholder="例如：吕树 吕小鱼" /></label>
+        <label class="field grow"><span>人物、关系或关键词</span><input v-model="query" placeholder="例如：吕树 吕小鱼" /></label>
         <label class="field compact"><span>结果数</span><select v-model="topK"><option v-for="n in [3, 5, 10, 20]" :key="n" :value="n">{{ n }}</option></select></label>
         <button type="button" class="button secondary filter-toggle" :aria-expanded="filtersOpen" @click="filtersOpen = !filtersOpen">章节范围</button>
         <button class="button primary" :disabled="loading || chaptersLoading || !!rangeError">{{ loading ? '检索中…' : '开始检索' }}</button>
@@ -172,6 +174,7 @@ function closeContext() { openChunk.value = null; contextGeneration++; contextBu
           <span>{{ chapterDisplay(hit.section_id, hit.section_title) }}</span>
           <span>行 {{ hit.start_line }}–{{ hit.end_line }}</span>
           <span>相关度 {{ hit.score.toFixed(1) }}</span>
+          <span v-for="source in hit.sources" :key="source">{{ sourceLabels[source] }}</span>
         </div>
         <p>{{ hit.snippet }}</p>
         <div class="result-footer">

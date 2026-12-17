@@ -11,8 +11,8 @@ vi.mock('../api', async importOriginal => {
 })
 const novel = { novel_id: 'book-1' } as NovelInfo
 const node: GraphNode = { id: 'a', name: '甲', type: 'person', aliases: [] }
-const span = { chunk_id: 'c1', section_id: 's1', section_title: '第一章', start_char: 0, end_char: 6, start_line: 1, end_line: 1, quote: '甲并非乙的师父。' }
-const edge = { id: 'r1', source: 'a', target: 'b', type: 'disciple_of', polarity: 'denied' as const, statement_mode: 'character_claim' as const, evidence_total: 1, evidence_groups: [{ id: 'g1', spans: [span] }] }
+const span = { chunk_id: 'c1', section_id: 's1', section_title: '第一章', start_char: 0, end_char: 6, start_line: 1, end_line: 1, quote: '甲拜乙为师。' }
+const edge = { id: 'r1', source: 'a', target: 'b', type: 'disciple_of', evidence_total: 1, evidence_groups: [{ id: 'g1', spans: [span] }] }
 const result: GraphResult = { graph_version: 'v1', truncated: false, truncation_reason: null, search_complete: true,
   nodes: [node, { ...node, id: 'b', name: '乙' }], edges: [edge], paths: [] }
 const status: GraphStatus = { available: true, active_version: 'v1', error_code: null, configured: true, model_name: 'test', source_characters: 100,
@@ -29,7 +29,7 @@ beforeEach(() => {
 
 describe('KnowledgeGraphPanel', () => {
   it('keeps a pending mention context separate from the exploration evidence when changing tasks', async () => {
-    vi.mocked(graphApi.unresolved).mockResolvedValue({ ...result, items: [{ mention_id: 'm1', surface: '未确认称呼', type: 'person', anchor: span, contexts: [], candidates: [], reason: 'competing_identities' }], total: 1, offset: 0, limit: 20 })
+    vi.mocked(graphApi.unresolved).mockResolvedValue({ ...result, items: [{ mention_id: 'm1', surface: '未确认称呼', type: 'person', anchor: span, contexts: [], candidates: [], reason: 'shared_alias' }], total: 1, offset: 0, limit: 20 })
     const wrapper = mount(KnowledgeGraphPanel, { props: { novel }, global: { stubs: { KnowledgeGraphCanvas: true } } })
     await flushPromises()
     await wrapper.find('.graph-entity-search input').setValue('甲')
@@ -52,14 +52,14 @@ describe('KnowledgeGraphPanel', () => {
   it('loads pending mentions as source records and discards them when changing books', async () => {
     vi.mocked(graphApi.unresolved).mockResolvedValue({ ...result, items: [{ mention_id: 'm1', surface: '宝玉',
       type: 'person', anchor: span, contexts: [{ ...span, quote: '甄家的太太带了他们家的宝玉来了。' }],
-      candidates: [{ ...node, name: '贾宝玉' }, { ...node, id: 'z', name: '甄宝玉' }], reason: 'competing_identities' }],
+      candidates: [{ ...node, name: '贾宝玉' }, { ...node, id: 'z', name: '甄宝玉' }], reason: 'shared_alias' }],
       total: 1, offset: 0, limit: 20 })
     const wrapper = mount(KnowledgeGraphPanel, { props: { novel }, global: { stubs: { KnowledgeGraphCanvas: true } } })
     await flushPromises()
     expect(graphApi.unresolved).not.toHaveBeenCalled()
     await wrapper.find('.graph-unresolved button').trigger('click')
     await flushPromises()
-    expect(wrapper.find('.graph-unresolved').text()).toContain('当前范围 1 处待确认提及')
+    expect(wrapper.find('.graph-unresolved').text()).toContain('当前范围 1 个别名冲突')
     expect(wrapper.find('.graph-unresolved').text()).toContain('贾宝玉、甄宝玉')
     expect(wrapper.find('.graph-unresolved').text()).toContain('甄家的太太')
     expect(graphApi.neighbors).not.toHaveBeenCalled()
@@ -70,16 +70,13 @@ describe('KnowledgeGraphPanel', () => {
   })
   it('shows concurrency, separate wall/model times, and readable rate-limit retries', async () => {
     vi.mocked(graphApi.status).mockResolvedValue({ ...status,
-      extraction_concurrency: 4, resolution_concurrency: 4, rate_limit_retries: 3,
+      extraction_concurrency: 4, rate_limit_retries: 3,
       job: {
         job_id: 'j', graph_version: 'v1', status: 'completed', phase: 'publishing', stop_requested: false,
         can_resume: false, error_code: null, extraction: { completed: 8, total: 8 },
-        resolution: { completed: 16, total: 16 }, entity_count: 4, relation_count: 2, elapsed_seconds: 10,
-        phase_elapsed_seconds: { extracting: 3.2, resolving: 6.5 },
-        phase_model_seconds: { extracting: 12.1, resolving: 23.4 },
-        quality_stats: { candidates_before: { person: 12, item: 20 }, candidates_after: { person: 12, item: 2 },
-          entities_after: { person: 3, item: 1 }, filtered_reasons: { low_frequency_background: 18 },
-          minimum_mentions: 3, ambiguous_count: 2, identity_rejected_count: 4, batch_request_count: 5 },
+        entity_count: 4, relation_count: 2, elapsed_seconds: 10,
+        phase_elapsed_seconds: { extracting: 3.2, materializing: 6.5 },
+        phase_model_seconds: { extracting: 12.1 },
         usage: { request_count: 20, reported_input_tokens: 100, reported_output_tokens: 100,
           unknown_request_count: 0, failed_request_count: 1 },
         events: [{ code: 'graph_model_rate_limit_retry', level: 'warning', created_at: '' }],
@@ -96,11 +93,6 @@ describe('KnowledgeGraphPanel', () => {
     expect(wrapper.text()).toContain('并发时可大于实际耗时')
     expect(wrapper.text()).toContain('正在等待后重试')
     expect(wrapper.text()).not.toContain('graph_model_rate_limit_retry')
-    expect(wrapper.text()).toContain('物品：候选记录 20 → 2 · 最终实体 1')
-    expect(wrapper.text()).toContain('低频背景实体：过滤 18 项')
-    expect(wrapper.text()).toContain('拒绝身份线索 4 条')
-    expect(wrapper.text()).toContain('身份不确定 2 次')
-    expect(wrapper.text()).toContain('批量消歧请求 5 次')
     wrapper.unmount()
   })
   it('shows all aliases in search candidates and selected entities for both path endpoints', async () => {
@@ -134,17 +126,16 @@ describe('KnowledgeGraphPanel', () => {
     vi.mocked(graphApi.status).mockResolvedValue({ ...status, job: {
       job_id: 'j', graph_version: 'v1', status: 'failed', phase: 'extracting', stop_requested: false,
       can_resume: true, error_code: 'graph_extraction_processing_failed', extraction: { completed: 35, total: 429, cached: 1 },
-      resolution: { completed: 0, total: 0 }, entity_count: 0, relation_count: 0, elapsed_seconds: 655,
+      entity_count: 0, relation_count: 0, elapsed_seconds: 655,
       usage: { request_count: 52, reported_input_tokens: 183023, reported_output_tokens: 98494, unknown_request_count: 0, failed_request_count: 0 },
       events: [{ code: 'graph_processing_failure:extract:25:0:a:a:b:ValueError', level: 'error', created_at: '' },
-        { code: 'graph_extraction_capacity_saved', level: 'warning', created_at: '' }],
+        ],
     } })
     const wrapper = mount(KnowledgeGraphPanel, { props: { novel }, global: { stubs: { KnowledgeGraphCanvas: true } } })
     await flushPromises()
     expect(wrapper.text()).toContain('另有 1 批成功返回的候选已缓存')
     expect(wrapper.text()).toContain('修复后继续构建可复用缓存')
     expect(wrapper.text()).toContain('片段 extract:25:0:a:a:b 处理失败（ValueError）')
-    expect(wrapper.text()).toContain('已保存所有通过校验的候选')
     expect(wrapper.text()).not.toContain('请检查模型配置后继续')
     wrapper.unmount()
   })
@@ -152,15 +143,15 @@ describe('KnowledgeGraphPanel', () => {
     vi.mocked(graphApi.status).mockResolvedValue({ ...status, job: {
       job_id: 'j', graph_version: 'v1', status: 'failed', phase: 'extracting', stop_requested: false,
       can_resume: true, error_code: 'graph_model_output_limit', extraction: { completed: 4, total: 419 },
-      resolution: { completed: 0, total: 0 }, entity_count: 0, relation_count: 0, elapsed_seconds: 182,
+      entity_count: 0, relation_count: 0, elapsed_seconds: 182,
       usage: { request_count: 8, reported_input_tokens: 23277, reported_output_tokens: 27822, unknown_request_count: 0, failed_request_count: 3 },
       events: [{ code: 'graph_model_output_limit', level: 'error', created_at: '' },
         { code: 'rejected_relations:8', level: 'warning', created_at: '' },
-        { code: 'graph_extraction_compact_fallback', level: 'warning', created_at: '' }],
+        { code: 'graph_extraction_output_split', level: 'warning', created_at: '' }],
     } })
     const wrapper = mount(KnowledgeGraphPanel, { props: { novel }, global: { stubs: { KnowledgeGraphCanvas: true } } })
     await flushPromises()
-    expect(wrapper.text()).toContain('片段编号精简抽取')
+    expect(wrapper.text()).toContain('较长的片段会自动拆分')
     expect(wrapper.text()).toContain('过滤了 8 个未通过校验的关系')
     expect(wrapper.text()).not.toContain('graph_model_output_limit')
     expect(wrapper.text()).not.toContain('rejected_relations')
@@ -170,7 +161,7 @@ describe('KnowledgeGraphPanel', () => {
     const job: GraphJob = {
       job_id: 'saved-job', graph_version: 'v1', status: 'failed', phase: 'extracting',
       stop_requested: false, can_resume: true, error_code: 'graph_model_timeout',
-      extraction: { completed: 4, total: 417 }, resolution: { completed: 0, total: 0 },
+      extraction: { completed: 4, total: 417 },
       entity_count: 0, relation_count: 0, elapsed_seconds: 306,
       usage: { request_count: 6, reported_input_tokens: 12721, reported_output_tokens: 9500, unknown_request_count: 2, failed_request_count: 2 },
       events: [{ code: 'graph_extraction_output_split', level: 'warning', created_at: '' }],
@@ -205,7 +196,7 @@ describe('KnowledgeGraphPanel', () => {
     expect(graphApi.build).toHaveBeenCalledWith('book-1', 'start', undefined)
     wrapper.unmount()
   })
-  it('labels denied/reported edges and reads original evidence', async () => {
+  it('labels relations and reads original evidence', async () => {
     const wrapper = mount(KnowledgeGraphPanel, { props: { novel }, global: { stubs: { KnowledgeGraphCanvas: true } } })
     await flushPromises()
     await wrapper.find('.graph-entity-search input').setValue('甲')
@@ -214,8 +205,6 @@ describe('KnowledgeGraphPanel', () => {
     await flushPromises()
     await wrapper.find('.graph-candidates button').trigger('click')
     await flushPromises()
-    expect(wrapper.text()).toContain('（否认）')
-    expect(wrapper.text()).toContain('（人物说法）')
     await wrapper.find('.graph-edge-list button').trigger('click')
     await flushPromises()
     expect(wrapper.find('.graph-evidence').text()).toContain(span.quote)

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from collections import Counter, defaultdict
+from collections import defaultdict
 
 from .models import GraphError
 from .ontology import SYMMETRIC, digest, normalize
@@ -29,12 +29,9 @@ def load_snapshot(db, version):
     for row in db.execute("SELECT * FROM graph_evidence_groups WHERE version=? ORDER BY group_id", (version,)):
         groups[row["relation_id"]].append(spans[row["group_id"]])
     relations = [{"id": r["relation_id"], "source": r["source_id"], "target": r["target_id"],
-                  "type": r["relation_type"], "polarity": r["polarity"], "statement_mode": r["statement_mode"],
-                  "groups": groups[r["relation_id"]]}
+                  "type": r["relation_type"], "groups": groups[r["relation_id"]]}
                  for r in db.execute("SELECT * FROM graph_relations WHERE version=? ORDER BY relation_id", (version,))]
-    bindings = [json.loads(r[0]) for r in db.execute("SELECT payload FROM graph_source_mentions WHERE version=? ORDER BY mention_id", (version,))]
-    facts = [json.loads(r[0]) for r in db.execute("SELECT payload FROM graph_fact_candidates WHERE version=? ORDER BY candidate_id", (version,))]
-    return {"entities": entities, "relations": relations, "bindings": bindings, "facts": facts}
+    return {"entities": entities, "relations": relations}
 
 
 def merge_snapshot(snapshot, source_id, target_id, version, canonical_name=None):
@@ -47,8 +44,6 @@ def rename_entity(entity, canonical_name):
                if normalize(name) != normalize(canonical_name)}
     entity["aliases"] = list(aliases.values())
     entity["name"] = canonical_name
-    if not any(f["name"] == canonical_name for f in entity.get("name_forms", [])):
-        entity.setdefault("name_forms", []).append({"name": canonical_name, "kind": "proper_name"})
 
 
 def merge_entities_snapshot(snapshot, entity_ids, target_id, version, canonical_name=None):
@@ -66,26 +61,12 @@ def merge_entities_snapshot(snapshot, entity_ids, target_id, version, canonical_
     summaries = [{"id": e["id"], "name": e["name"], "aliases": list(e["aliases"]), "mention_count": len(e["mentions"])} for e in participants]
     target_before = len(target["mentions"])
     target["aliases"] = sorted({name for e in participants for name in [e["name"], *e["aliases"]]})
-    forms = {normalize(f["name"]): f for e in [*participants, target] for f in e.get("name_forms", [])}
-    for summary in summaries:
-        name = summary["name"]
-        forms.setdefault(normalize(name), {"name": name, "kind": "proper_name"})
-    target["name_forms"] = list(forms.values())
-    target["identity_evidence"] = sorted({mid for e in participants for mid in e.get("identity_evidence", [])})
     target["mentions"] = sorted({mention_key(m, target["type"]): m for e in participants
                                  for m in e["mentions"]}.values(), key=lambda m: m["start_char"])
     rename_entity(target, canonical_name or target["name"])
     for eid in selected - {target_id}:
         del entities[eid]
     remap = lambda eid: target_id if eid in selected else eid
-    for binding in snapshot["bindings"]:
-        binding["entity_id"] = remap(binding.get("entity_id"))
-        binding["candidate_ids"] = sorted({remap(eid) for eid in binding.get("candidate_ids", [])})
-    for fact in snapshot["facts"]:
-        for side in ("source_id", "target_id"):
-            fact[side] = remap(fact.get(side))
-        if fact.get("source_id") is not None and fact.get("source_id") == fact.get("target_id"):
-            fact.update(status="filtered", reason="manual_merge_self_relation")
     edges, self_edges = {}, 0
     for edge in snapshot["relations"]:
         left, right = remap(edge["source"]), remap(edge["target"])
@@ -94,7 +75,7 @@ def merge_entities_snapshot(snapshot, entity_ids, target_id, version, canonical_
             continue
         if edge["type"] in SYMMETRIC:
             left, right = sorted((left, right))
-        key = (left, edge["type"], right, edge["polarity"], edge["statement_mode"])
+        key = (left, edge["type"], right)
         merged = edges.setdefault(key, {**edge, "id": digest([version, *key]), "source": left, "target": right, "groups": []})
         for group in edge["groups"]:
             if group not in merged["groups"]:
@@ -170,8 +151,7 @@ class GraphRevisions:
         version = uuid.uuid4().hex
         db.execute("INSERT INTO graph_versions VALUES(?,?,'staging',?,?,?,?,NULL,?)", (version, row["novel_id"], row["fingerprint"],
                    row["source_identity"], row["model_identity"], now(), row["counts_json"]))
-        for table in ("graph_entities", "graph_aliases", "graph_mentions", "graph_relations", "graph_evidence_groups", "graph_evidence_spans",
-                      "graph_source_mentions", "graph_identity_decisions", "graph_fact_candidates"):
+        for table in ("graph_entities", "graph_aliases", "graph_mentions", "graph_relations", "graph_evidence_groups", "graph_evidence_spans"):
             columns = [r["name"] for r in db.execute(f"PRAGMA table_info({table})") if r["name"] != "version"]
             names = ",".join(columns)
             db.execute(f"INSERT INTO {table}(version,{names}) SELECT ?,{names} FROM {table} WHERE version=?", (version, row["version"]))
@@ -179,23 +159,9 @@ class GraphRevisions:
 
     def _save(self, db, version, snapshot):
         self.storage.materialize_in(db, version, list(snapshot["entities"].values()), snapshot["relations"])
-        for binding in snapshot["bindings"]:
-            db.execute("UPDATE graph_source_mentions SET entity_id=?,status=?,payload=? WHERE version=? AND mention_id=?",
-                       (binding["entity_id"], binding["status"], encode(binding), version, binding["mention_id"]))
-        for fact in snapshot["facts"]:
-            db.execute("UPDATE graph_fact_candidates SET status=?,payload=? WHERE version=? AND candidate_id=?",
-                       (fact["status"], encode(fact), version, fact["candidate_id"]))
-        counts = json.loads(db.execute("SELECT counts_json FROM graph_versions WHERE version=?", (version,)).fetchone()[0])
-        if "quality_stats" in counts:
-            counts["quality_stats"]["entities_after"] = dict(Counter(e["type"] for e in snapshot["entities"].values()))
-            counts["quality_stats"]["pending_facts"] = sum(f["status"] == "pending" for f in snapshot["facts"])
-            db.execute("UPDATE graph_versions SET counts_json=? WHERE version=?", (encode(counts), version))
-
     def _publish(self, db, row, version, operation, rules, details, restored_from=None):
         if db.execute("PRAGMA foreign_key_check").fetchone():
             raise ValueError("graph_foreign_key_failed")
-        if db.execute("SELECT 1 FROM graph_source_mentions m WHERE m.version=? AND m.status='resolved' AND NOT EXISTS (SELECT 1 FROM graph_entities e WHERE e.version=m.version AND e.entity_id=m.entity_id)", (version,)).fetchone():
-            raise ValueError("graph_identity_binding_invalid")
         if db.execute("SELECT 1 FROM graph_relations r WHERE r.version=? AND NOT EXISTS (SELECT 1 FROM graph_evidence_groups g WHERE g.version=r.version AND g.relation_id=r.relation_id)", (version,)).fetchone():
             raise ValueError("graph_evidence_missing")
         revision = self._revision(db, row["version"])
@@ -273,6 +239,8 @@ class GraphRevisions:
                 return
             snapshot = load_snapshot(db, version)
             for rule in rules:
+                if rule["status"] == "skipped":
+                    continue
                 reason = None
                 if rule["source_identity"] != identity:
                     reason = "正文或原文位置映射已变化"
@@ -280,7 +248,7 @@ class GraphRevisions:
                     basis = load_snapshot(db, rule["basis_version"])
                     ownership = {mention_key(m, e["type"]): e["id"] for e in snapshot["entities"].values() for m in e["mentions"]}
                     sides = []
-                    participant_ids = rule.get("entity_ids") or [rule["source_entity_id"], rule["target_entity_id"]]
+                    participant_ids = rule["entity_ids"]
                     for eid in participant_ids:
                         entity = basis["entities"][eid]
                         keys = {mention_key(m, entity["type"]) for m in entity["mentions"]}

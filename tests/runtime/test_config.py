@@ -130,10 +130,10 @@ def test_graph_generation_limits_and_chat_defaults_are_independent(monkeypatch):
     assert graph_request_timeout_seconds(120) == 180
     assert graph_request_timeout_seconds(300) == 300
     assert graph_request_retries() == 1
-    assert graph_max_output_tokens() == 6144
+    assert graph_max_output_tokens() == 3072
     config = ModelConfig(api_key="test-key", model_name="gpt-4.1-mini")
     model = config.create_model(max_retries=0, max_tokens=graph_max_output_tokens())
-    assert model.max_tokens == 6144 and model.max_retries == 0
+    assert model.max_tokens == 3072 and model.max_retries == 0
     assert config.request_timeout_seconds == 120
     monkeypatch.setenv("NOVEL_AGENT_GRAPH_REQUEST_TIMEOUT_SECONDS", "240")
     monkeypatch.setenv("NOVEL_AGENT_GRAPH_REQUEST_RETRIES", "2")

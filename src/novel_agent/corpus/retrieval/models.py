@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Protocol
 
 from pydantic import BaseModel
@@ -15,6 +16,17 @@ class RetrievalPassage(BaseModel):
     start_line: int
     end_line: int
     text: str
+
+
+@dataclass(frozen=True)
+class GraphLocation:
+    chunk_id: str
+    start_char: int
+    end_char: int
+
+
+class GraphRetriever(Protocol):
+    def retrieval_locations(self, query: str, allowed_sections: set[str]) -> list[GraphLocation]: ...
 
 
 class EmbeddingProvider(Protocol):
