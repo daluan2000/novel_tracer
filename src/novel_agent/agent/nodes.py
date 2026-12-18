@@ -16,12 +16,15 @@ from novel_agent.agent.context import (
     conversation_messages as _conversation_messages,
     current_task as _current_task,
     decode_tool_result as _tool_result,
+    evidence_source as _evidence_source,
     evidence_summary as _evidence_summary,
     first_pending_task_id as _first_pending_task_id,
     hypothesis_summary as _hypothesis_summary,
     is_simple_question,
     latest_tool_exchange as _latest_tool_exchange,
     normalized_quote as _normalized_quote,
+    recent_book_sections as _recent_book_sections,
+    recent_search_hits as _recent_search_hits,
     research_history as _research_history,
     tool_call_fingerprints as _tool_call_fingerprints,
 )
@@ -144,8 +147,8 @@ class AgentNodes:
                 "termination_reason": "max_steps_reached",
             }
 
-        # 只给模型最近且必要的摘要，控制上下文长度。原始工具结果已经由
-        # Assessor 消化，不会在下一轮 Researcher 中整段重放。
+        # 传递目录 ID 和少量命中预览，便于限定章节并读取上下文。
+        current_attempts = state["task_attempts"].get(state.get("current_task_id"), 0)
         context = {
             "current_task": _current_task(state),
             "plan_status": [
@@ -156,6 +159,9 @@ class AgentNodes:
             "unresolved_questions": state["unresolved_questions"][-MAX_UNRESOLVED_QUESTIONS:],
             "suggested_queries": state["suggested_queries"][-MAX_SUGGESTED_QUERIES:],
             "remaining_steps": state["max_steps"] - state["step_count"],
+            "remaining_task_attempts": max(0, state["max_task_attempts"] - current_attempts),
+            "recent_book_sections": _recent_book_sections(state["messages"]),
+            "recent_search_hits": _recent_search_hits(state["messages"]),
             "recent_tool_calls": [
                 {
                     "tool": item.get("tool"),
@@ -204,17 +210,23 @@ class AgentNodes:
         # 找到最近一次 AI tool_calls 及其对应的 ToolMessage。ToolNode 只负责
         # 执行工具，工具结果的业务含义统一在这里解释。
         last_call_index, tool_messages = _latest_tool_exchange(state["messages"])
+        current_task_id = state.get("current_task_id") or "unassigned"
+        attempts_after_round = state["task_attempts"].get(current_task_id, 0) + int(bool(tool_messages))
+        tool_results = [
+            {"tool_name": message.name, "tool_result": _tool_result(message.content)}
+            for message in tool_messages
+        ]
         prompt_data = {
             "current_task": _current_task(state),
+            "question_mode": state["question_mode"],
             "plan": state["plan"],
             "existing_evidence": _evidence_summary(state["evidence"]),
             "existing_hypotheses": _hypothesis_summary(state["hypotheses"]),
             "unresolved_questions": state["unresolved_questions"][-MAX_UNRESOLVED_QUESTIONS:],
-            "tool_results": [
-                {"tool_name": message.name, "tool_result": _tool_result(message.content)}
-                for message in tool_messages
-            ],
+            "tool_results": tool_results,
             "steps": {"used": state["step_count"], "maximum": state["max_steps"]},
+            "task_attempts": {"used": attempts_after_round, "maximum": state["max_task_attempts"]},
+            "remaining_replans": state["max_replans"] - state["replan_count"],
         }
         output = self._invoke_structured(
             self.assess_model,
@@ -228,8 +240,7 @@ class AgentNodes:
             "assessor",
         )
 
-        # 模型提出的“证据”不能直接相信：先去重，再确认 quote 的确逐字存在于
-        # 指定 chunk。只有通过校验的内容才能进入最终写作材料。
+        # 引文须来自当轮可引用的原文。用工具返回的位置覆盖模型填的出处。
         existing_ids = {item["evidence_id"] for item in state["evidence"]}
         existing_quotes = {
             _normalized_quote(str(item.get("quote", "")))
@@ -238,7 +249,6 @@ class AgentNodes:
         }
         evidence = list(state["evidence"])
         rejected_quotes: list[str] = []
-        current_task_id = state.get("current_task_id") or "unassigned"
         current_count = sum(item.get("task_id") == current_task_id for item in evidence)
         remaining_capacity = max(0, state["max_evidence_per_task"] - current_count)
         for item in output.evidence[:3]:
@@ -249,15 +259,21 @@ class AgentNodes:
             normalized_quote = _normalized_quote(item.quote)
             if not normalized_quote or normalized_quote in existing_quotes:
                 continue
+            source = _evidence_source(tool_results, item.chunk_id, item.quote.strip())
             try:
-                valid = self.corpus.validate_quote(item.chunk_id, item.quote)
+                valid = source is not None and self.corpus.validate_quote(item.chunk_id, item.quote)
             except KeyError:
                 valid = False
-            if not valid:
+            if source is None or not valid:
                 rejected_quotes.append(item.evidence_id)
                 continue
             evidence_item = item.model_dump()
-            evidence_item["task_id"] = current_task_id
+            evidence_item.update(
+                task_id=current_task_id,
+                section_title=source["section_title"],
+                start_line=source["start_line"],
+                end_line=source["end_line"],
+            )
             evidence.append(evidence_item)
             existing_ids.add(item.evidence_id)
             existing_quotes.add(normalized_quote)
@@ -305,7 +321,7 @@ class AgentNodes:
         suggested_queries = _bounded_unique(output.suggested_queries, MAX_SUGGESTED_QUERIES)
         task_attempts = dict(state["task_attempts"])
         if tool_messages:
-            task_attempts[current_task_id] = task_attempts.get(current_task_id, 0) + 1
+            task_attempts[current_task_id] = attempts_after_round
 
         # 任务只有在 Assessor 判定完成且至少拥有一条有效证据时才能 completed；
         # 达到单任务尝试上限仍无证据时标为 blocked，避免卡死在一个任务上。
@@ -387,6 +403,12 @@ class AgentNodes:
 
         prompt_data = {
             "plan": state["plan"],
+            "seen_task_ids": sorted({
+                *(task["task_id"] for task in state["plan"]),
+                *state["task_attempts"],
+                *(item["task_id"] for item in state["evidence"]),
+            }),
+            "remaining_steps": state["max_steps"] - state["step_count"],
             "evidence_summary": _evidence_summary(state["evidence"]),
             "review": {
                 key: (state["review"] or {}).get(key)

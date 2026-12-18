@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import Any, ClassVar
 
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -324,6 +325,115 @@ def test_latest_tool_exchange_does_not_reuse_previous_result() -> None:
     ]
 
     assert _latest_tool_exchange(messages) == (-1, [])
+
+
+def test_recent_search_locations_and_task_budget_reach_model_nodes(corpus: NovelCorpus) -> None:
+    tools = build_tools(corpus)
+    search = next(tool for tool in tools if tool.name == "search_novel")
+    directory = next(tool for tool in tools if tool.name == "get_book_structure")
+    directory_args = {"section_limit": 2}
+    directory_content = directory.invoke(directory_args)
+    tool_args = {"keyword": "庙会", "top_k": 2}
+    tool_content = search.invoke(tool_args)
+    hit = json.loads(tool_content)[0]
+    nodes = AgentNodes(ScriptedChatModel(), tools, corpus)
+    state = initial_state("分析庙会情节", 8)
+    state.update(nodes.planner(state))
+    state["messages"].extend([
+        AIMessage(content="", tool_calls=[{
+            "name": "get_book_structure", "args": directory_args, "id": "directory-1", "type": "tool_call",
+        }]),
+        ToolMessage(content=directory_content, tool_call_id="directory-1", name="get_book_structure"),
+        AIMessage(content="", tool_calls=[{
+            "name": "search_novel", "args": tool_args, "id": "search-1", "type": "tool_call",
+        }]),
+        ToolMessage(content=tool_content, tool_call_id="search-1", name="search_novel"),
+    ])
+    state["step_count"] = 1
+    ScriptedChatModel.assessment_chunk_id = hit["chunk_id"]
+
+    state.update(nodes.assessor(state))
+    nodes.researcher(state)
+
+    assess_data = json.loads(ScriptedChatModel.structured_messages[AssessmentOutput][-1].content.split("\n", 1)[1])
+    assert assess_data["tool_results"][0]["tool_result"][0] == hit
+    assert assess_data["task_attempts"] == {"used": 1, "maximum": 2}
+    research_messages = ScriptedChatModel.research_messages
+    research_data = json.loads(research_messages[-1].content.split("\n", 1)[1])
+    assert research_data["recent_book_sections"] == [
+        {"section_id": section["section_id"], "title": section["title"]}
+        for section in json.loads(directory_content)["sections"]
+    ]
+    assert research_data["recent_search_hits"][0] == {
+        "chunk_id": hit["chunk_id"],
+        "section_id": hit["section_id"],
+        "section_title": hit["section_title"],
+        "preview": hit["snippet"][:160],
+    }
+    assert research_data["remaining_task_attempts"] == 1
+    assert all(not isinstance(message, ToolMessage) for message in research_messages)
+
+
+def test_replanner_receives_previous_task_ids_even_after_plan_changes(corpus: NovelCorpus) -> None:
+    nodes = AgentNodes(ScriptedChatModel(), build_tools(corpus), corpus)
+    state = initial_state("分析庙会情节", 8)
+    state.update(nodes.planner(state))
+    state["task_attempts"] = {"T2": 2}
+    state["evidence"] = [{"task_id": "T3", "evidence_id": "E1"}]
+    state["step_count"] = 3
+
+    nodes.replanner(state)
+
+    message = ScriptedChatModel.structured_messages[ReplanOutput][-1]
+    context = json.loads(message.content.split("\n", 1)[1])
+    assert context["seen_task_ids"] == ["T1", "T2", "T3"]
+    assert context["remaining_steps"] == 5
+
+
+def test_assessor_accepts_only_seen_text_and_uses_tool_citation(corpus: NovelCorpus) -> None:
+    tools = build_tools(corpus)
+    search = next(tool for tool in tools if tool.name == "search_novel")
+    args = {"keyword": "庙会", "top_k": 1}
+    content = search.invoke(args)
+    hit = json.loads(content)[0]
+    unseen_quote = corpus.get_chunk(hit["chunk_id"]).text
+    seen_quote = "吕树在庙会上遇到了吕小鱼"
+    assert seen_quote in hit["snippet"]
+    assert unseen_quote not in hit["snippet"]
+    candidate = {
+        "task_id": "T1",
+        "claim": "二人在庙会上相遇",
+        "section_title": "模型写错的章名",
+        "chunk_id": hit["chunk_id"],
+        "start_line": 999,
+        "end_line": 999,
+        "interpretation": "交代相遇地点",
+    }
+    nodes = AgentNodes(ScriptedChatModel(), tools, corpus)
+    state = initial_state("他们在哪里遇见？", 4)
+    state.update(nodes.planner(state))
+    state["messages"].extend([
+        AIMessage(content="", tool_calls=[{
+            "name": "search_novel", "args": args, "id": "search-1", "type": "tool_call",
+        }]),
+        ToolMessage(content=content, tool_call_id="search-1", name="search_novel"),
+    ])
+    nodes.assess_model = RunnableLambda(lambda _: AssessmentOutput(
+        evidence=[
+            {**candidate, "evidence_id": "E1", "quote": seen_quote},
+            {**candidate, "evidence_id": "E2", "quote": unseen_quote},
+        ],
+        sufficient=True,
+        completed_task_ids=["T1"],
+    ))
+
+    result = nodes.assessor(state)
+
+    assert len(result["evidence"]) == 1
+    evidence = result["evidence"][0]
+    assert evidence["evidence_id"] == "E1"
+    assert all(evidence[key] == hit[key] for key in ("chunk_id", "section_title", "start_line", "end_line"))
+    assert result["tool_call_history"][0]["rejected_evidence_ids"] == ["E2"]
 
 
 def test_simple_question_uses_deterministic_single_task_plan(tmp_path) -> None:

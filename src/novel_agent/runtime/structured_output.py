@@ -76,10 +76,18 @@ _VALIDATION_HINTS = {
     "int_parsing": "使用整数",
     "int_from_float": "使用整数",
     "greater_than_equal": "遵守 Schema 的最小值",
-    "too_short": "满足 Schema 的最小数量，不能提交空证据",
+    "too_short": "满足 Schema 规定的最小长度或条目数，内容须有原始输入依据",
     "too_long": "遵守 Schema 的最大数量",
     "string_too_short": "满足 Schema 的最小字符串长度",
     "string_too_long": "遵守 Schema 的最大字符串长度",
+}
+
+
+_RETRY_REASONS = {
+    "empty_response": "没有收到可解析的输出",
+    "missing_tool_call": "没有返回所需的工具调用",
+    "schema_validation_error": "返回的字段或取值不符合工具 Schema",
+    "invalid_structured_output": "工具调用的结构无法解析",
 }
 
 
@@ -107,13 +115,14 @@ def _validation_issues(error: Any, schema: type[BaseModel]) -> list[dict[str, st
 
 
 def _retry_instruction(schema: type[BaseModel], reason: str, issues: list[dict[str, str]]) -> str:
+    failure = _RETRY_REASONS[reason]
     instruction = (
-        f"上一次响应未生成有效的 {schema.__name__}（{reason}）。"
-        f"请重新生成完整结果，只调用一次要求的 {schema.__name__} 工具；"
-        "参数必须是符合工具 Schema 的完整 JSON 对象，不要返回普通文本或只返回修正字段。"
+        f"上次提交未通过校验：{failure}。"
+        f"请依据原始输入和任务规则重新生成完整结果，只调用一次 {schema.__name__} 工具。"
+        "把完整 JSON 对象作为工具参数。核对必填字段、嵌套层级和枚举值，省去额外字段、正文和代码块。"
     )
     if issues:
-        instruction += "\n本次校验失败位置：\n" + "\n".join(
+        instruction += "\n上一份结果中需要修正的字段（数组下标从 0 开始）：\n" + "\n".join(
             f"- {issue['field']}: {_VALIDATION_HINTS.get(issue['type'], '遵守工具 Schema 的字段约束')}"
             for issue in issues
         )

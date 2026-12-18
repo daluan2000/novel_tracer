@@ -110,6 +110,60 @@ def latest_tool_exchange(messages: list[Any]) -> tuple[int, list[ToolMessage]]:
     return -1, []
 
 
+def recent_search_hits(messages: list[Any]) -> list[dict[str, Any]]:
+    """Keep a few locations from the latest tool round so research can read them next."""
+
+    _, tool_messages = latest_tool_exchange(messages)
+    hits = []
+    for message in tool_messages:
+        if message.name != "search_novel":
+            continue
+        result = decode_tool_result(message.content)
+        if not isinstance(result, list):
+            continue
+        for hit in result[:3]:
+            if isinstance(hit, dict) and hit.get("chunk_id"):
+                hits.append({
+                    "chunk_id": hit["chunk_id"],
+                    "section_id": hit.get("section_id"),
+                    "section_title": hit.get("section_title"),
+                    "preview": str(hit.get("snippet") or "")[:160],
+                })
+    return hits
+
+
+def recent_book_sections(messages: list[Any]) -> list[dict[str, Any]]:
+    """Retain the last directory page so later rounds can use its section IDs."""
+
+    for message in reversed(messages):
+        if not isinstance(message, ToolMessage) or message.name != "get_book_structure":
+            continue
+        result = decode_tool_result(message.content)
+        if isinstance(result, dict) and result.get("sections"):
+            return [
+                {"section_id": section["section_id"], "title": section["title"]}
+                for section in result["sections"][:20]
+            ]
+    return []
+
+
+def evidence_source(
+    tool_results: list[dict[str, Any]], chunk_id: str, quote: str
+) -> dict[str, Any] | None:
+    """Find the narrowest passage in this round that actually contains the quote."""
+
+    matches = []
+    for tool in tool_results:
+        field = {"search_novel": "snippet", "read_context": "text", "read_section": "text"}.get(
+            tool["tool_name"]
+        )
+        result = tool["tool_result"]
+        if field is None or not isinstance(result, list):
+            continue
+        matches.extend(item for item in result if item["chunk_id"] == chunk_id and quote in item[field])
+    return min(matches, key=lambda item: item["end_line"] - item["start_line"], default=None)
+
+
 def decode_tool_result(content: Any) -> Any:
     if not isinstance(content, str):
         return content
